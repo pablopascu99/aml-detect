@@ -74,9 +74,49 @@ Lee `samples/<SAMPLE>/transactions.csv` (ya ordenado cronológicamente) y public
 | `REPLAY_MODE` | Comportamiento | Cuándo usarlo |
 |---|---|---|
 | `rate` | `EVENTS_PER_SECOND` eventos/seg, espaciado uniforme | Pruebas de carga y funcionales predecibles |
-| `accelerated` | Conserva los huecos entre transacciones originales divididos por `SPEED_FACTOR` | Reproducir la forma real del tráfico (picos diarios, noches) |
+| `accelerated` | Conserva los huecos entre transacciones originales divididos por `SPEED_FACTOR` | Reproducir la forma real del tráfico (picos diarios, noches) comprimido en minutos |
+| `realtime` | Velocidad 1x: cada transacción se emite cuando el reloj llega a su fecha/hora del dataset desplazada al calendario actual | Simular producción: el sistema recibe hoy lo que el banco recibió "hace un año" a la misma hora |
 
-Referencia: `dev_week` son 42k eventos ≈ 14 min a 50 ev/s, o ≈ 10 min a factor 1000. Ten en cuenta que en ambos modos el tiempo se comprime, así que una ventana "24h" del dataset equivale a 86 s a factor 1000.
+Referencia: `dev_week` son 42k eventos ≈ 14 min a 50 ev/s, o ≈ 10 min a factor 1000. En `rate` y `accelerated` el tiempo se comprime, así que una ventana "24h" del dataset equivale a 86 s a factor 1000. En `realtime` no hay compresión: un día de datos tarda un día.
+
+### Modo `realtime` (simulación de producción)
+
+**Qué hace.** El dataset va del 2025-10-13 al 2026-04-13. El inyector suma N años enteros a cada timestamp (por defecto N se calcula solo) y espera a que el reloj llegue a ese instante para publicar. Ejemplo: si hoy es 2026-10-16 y son las 13:05:02 (hora de Madrid), en ese momento se publica la transacción cuyo `timestamp` del dataset es `2025-10-16 13:05:02`. El evento sale con `timestamp = 2026-10-16T13:05:02+02:00` y el original en `source.timestamp`.
+
+**Cómo lanzarlo.**
+
+```bash
+# 1. Asegúrate de que el recorte cubre la fecha de hoy (ver manifest.json; se regenera cada semana)
+cat samples/realtime_week/manifest.json
+
+# 2. En .env
+REPLAY_MODE=realtime
+SAMPLE=realtime_week
+
+# 3. Lanza el inyector en segundo plano y déjalo correr
+docker compose --profile inject up -d injector
+docker compose logs -f injector
+```
+
+Al arrancar verás dos líneas clave:
+
+```text
+Realtime mapping: source +1 year(s) +0 day(s), timezone=Europe/Madrid, past events=skip
+Skipped 23410 past events; first live event scheduled at 2026-10-16T13:05:02+02:00
+```
+
+**Qué datos usar.** `samples/realtime_week` es una ventana rodante de 7 días que empieza en (hoy − 1 año). Quien tenga el dataset completo (`source/transactions/`, no versionado) la regenera y la sube con `python source/make_samples.py`; si la ventana ya no cubre la fecha actual el inyector saltará todos los eventos y terminará con `sent=0`. Cualquier otro recorte vale si contiene la fecha de hoy menos N años (por ejemplo `dev_week` servirá del 20 al 26 de octubre de 2026; `laundering_cases` cubre todo el rango pero con poca densidad). Para el dataset completo, `DATA_FILE=/ruta/transactions.csv`.
+
+**Variables específicas.**
+
+| Variable | Por defecto | Significado |
+|---|---|---|
+| `TIME_SHIFT_YEARS` | `auto` | Años que se suman al dataset. `auto` elige el menor N ≥ 1 que deja el final del fichero en el futuro (hoy: 1; a partir de mayo de 2027: 2). Un entero fijo fuerza el valor. |
+| `TIME_SHIFT_DAYS` | `0` | Días extra. Con `-1`, el 2025-10-16 (jueves) cae en 2026-10-15 (jueves): usa esto si tus reglas dependen del día de la semana. |
+| `SOURCE_TIMEZONE` | `Europe/Madrid` | Zona en la que se interpretan las horas del dataset. Con `UTC`, el 13:05 del dataset saldría a las 15:05 de Madrid en octubre. |
+| `REALTIME_PAST_EVENTS` | `skip` | Qué hacer al arrancar con lo que ya debería haber salido: `skip` lo ignora (comportamiento de producción); `emit` lo vuelca de golpe y después continúa en tiempo real (útil para que el sistema arranque con contexto del día). |
+
+Notas: `LOOP` se ignora en este modo; `MAX_EVENTS` cuenta solo eventos emitidos, no saltados; al terminar el fichero el contenedor sale con código 0 (usa `restart: unless-stopped` o relanza tras regenerar el recorte). El inyector respeta `SIGTERM` incluso durante esperas largas, así que `docker compose stop injector` es seguro.
 
 ### Variables
 

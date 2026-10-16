@@ -206,12 +206,14 @@ Cada recorte vive en `samples/<nombre>/` y contiene los mismos cuatro ficheros (
 | `smoke_day` | Un día completo (2025-10-17) | ~10k | 30 | ~3 MB |
 | `dev_week` | Una semana completa (2025-10-20 → 2025-10-26) | ~42k | 82 (las 3 tipologías) | ~13 MB |
 | `laundering_cases` | Todos los casos de blanqueo + historial completo de sus cuentas origen + 150 cuentas normales aleatorias (semilla fija) | ~48k | 1.411 (todos) | ~15 MB |
+| `realtime_week` | Ventana rodante de 7 días desde (hoy − 1 año). Es el recorte que consume el inyector en `REPLAY_MODE=realtime`; **regenerar y subir cada semana** | ~42k | ~80 | ~13 MB |
 
 Uso recomendado:
 
 - `smoke_day`: pruebas rápidas de ingestión y del inyector.
 - `dev_week`: desarrollo de reglas y features con ventanas temporales en un flujo realista (la densidad de blanqueo es la real, ~0,2%).
 - `laundering_cases`: evaluación de cobertura por tipología. Mantiene el historial completo de cada cuenta implicada para que las features por cuenta (volumen 24h, fan-out, proximidad al umbral…) sean coherentes, pero la proporción de positivos está artificialmente inflada, así que no sirve para estimar falsos positivos.
+- `realtime_week`: simulación de producción a velocidad real (ver README raíz, "Modo realtime"). La ventana se calcula en el momento de ejecutar `make_samples.py`; comprueba `manifest.json` para ver qué fechas cubre.
 
 Los recortes se definen en el diccionario `SAMPLES` de `make_samples.py`; añadir otra ventana temporal o criterio es una línea.
 
