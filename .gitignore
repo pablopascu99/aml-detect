@@ -1,1 +1,10 @@
-source/**
+# Datos pesados: se regeneran con source/prepare_aml_dataset.py y source/make_samples.py
+source/original/
+source/transactions/
+source/enrichment/
+source/labels/
+source/validation/
+
+# Python
+__pycache__/
+*.pyc

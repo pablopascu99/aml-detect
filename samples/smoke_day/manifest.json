@@ -1,0 +1,32 @@
+{
+  "name": "smoke_day",
+  "description": "Un dia completo de actividad (2025-10-17). Pensado para pruebas rapidas del inyector.",
+  "rows": 10222,
+  "timestamp_min": "2025-10-17T00:00:12",
+  "timestamp_max": "2025-10-17T23:59:51",
+  "accounts_orig": 4613,
+  "accounts_dest": 5260,
+  "laundering_rows": 30,
+  "typologies": {
+    "layering": 25,
+    "structuring": 5
+  },
+  "files": {
+    "transactions.csv": {
+      "rows": 10222,
+      "bytes": 1246657
+    },
+    "enrichment.csv": {
+      "rows": 10222,
+      "bytes": 1647958
+    },
+    "labels.csv": {
+      "rows": 10222,
+      "bytes": 321951
+    },
+    "typology_details.csv": {
+      "rows": 30,
+      "bytes": 15687
+    }
+  }
+}

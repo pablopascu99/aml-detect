@@ -1,0 +1,33 @@
+{
+  "name": "laundering_cases",
+  "description": "Todos los casos de blanqueo mas el historial completo de sus cuentas origen, y 150 cuentas normales aleatorias (seed 42) como negativos.",
+  "rows": 48453,
+  "timestamp_min": "2025-10-13T17:13:01",
+  "timestamp_max": "2026-04-27T13:38:24",
+  "accounts_orig": 434,
+  "accounts_dest": 3719,
+  "laundering_rows": 1411,
+  "typologies": {
+    "layering": 1005,
+    "structuring": 348,
+    "integration": 58
+  },
+  "files": {
+    "transactions.csv": {
+      "rows": 48453,
+      "bytes": 5967317
+    },
+    "enrichment.csv": {
+      "rows": 48453,
+      "bytes": 7880003
+    },
+    "labels.csv": {
+      "rows": 48453,
+      "bytes": 1505558
+    },
+    "typology_details.csv": {
+      "rows": 1411,
+      "bytes": 607346
+    }
+  }
+}

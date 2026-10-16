@@ -1,0 +1,33 @@
+{
+  "name": "dev_week",
+  "description": "Una semana completa (2025-10-20 a 2025-10-26) con las tres tipologias presentes. Replay cronologico realista.",
+  "rows": 42045,
+  "timestamp_min": "2025-10-20T00:00:11",
+  "timestamp_max": "2025-10-26T23:59:34",
+  "accounts_orig": 8737,
+  "accounts_dest": 9117,
+  "laundering_rows": 82,
+  "typologies": {
+    "layering": 56,
+    "structuring": 19,
+    "integration": 7
+  },
+  "files": {
+    "transactions.csv": {
+      "rows": 42045,
+      "bytes": 5130374
+    },
+    "enrichment.csv": {
+      "rows": 42045,
+      "bytes": 6778742
+    },
+    "labels.csv": {
+      "rows": 42045,
+      "bytes": 1302033
+    },
+    "typology_details.csv": {
+      "rows": 82,
+      "bytes": 37501
+    }
+  }
+}
