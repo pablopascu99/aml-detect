@@ -1,0 +1,6 @@
+# Topics declarados de la plataforma. Un topic por línea:
+#   <nombre> <particiones> [clave=valor ...]
+# Se crean de forma idempotente al arrancar (servicio kafka-init).
+# Para añadir un topic nuevo basta con añadir una línea y relanzar `docker compose up kafka-init`.
+
+transactions.raw 6 retention.ms=604800000 cleanup.policy=delete

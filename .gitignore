@@ -8,3 +8,7 @@ source/validation/
 # Python
 __pycache__/
 *.pyc
+.venv/
+
+# Configuración local
+.env

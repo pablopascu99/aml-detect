@@ -1,0 +1,114 @@
+name: aml-detect
+
+services:
+  kafka:
+    image: apache/kafka:4.1.0
+    container_name: aml-kafka
+    hostname: kafka
+    ports:
+      - "9092:9092"   # listener para clientes en el host (localhost:9092)
+    environment:
+      # UUID en base64 (22 chars); debe permanecer fijo mientras exista el volumen kafka-data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      # INTERNAL: tráfico entre contenedores; HOST: tráfico desde la máquina anfitriona
+      KAFKA_LISTENERS: INTERNAL://kafka:29092,CONTROLLER://kafka:29093,HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      # Los topics se declaran en infra/kafka/topics.txt; nada de creación implícita
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    networks:
+      - aml-net
+
+  kafka-init:
+    image: apache/kafka:4.1.0
+    container_name: aml-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./infra/kafka/topics.txt:/topics/topics.txt:ro
+    entrypoint: ["/bin/sh", "-c"]
+    # tr -d '\r' hace el fichero tolerante a finales de línea de Windows
+    command:
+      - |
+        set -e
+        BIN=/opt/kafka/bin/kafka-topics.sh
+        BS=kafka:29092
+        tr -d '\r' < /topics/topics.txt | grep -v '^#' | grep -v '^[[:space:]]*$$' | while read -r name partitions configs; do
+          extra=""
+          for c in $$configs; do extra="$$extra --config $$c"; done
+          echo "Asegurando topic $$name ($$partitions particiones) $$configs"
+          $$BIN --bootstrap-server $$BS --create --if-not-exists --topic "$$name" --partitions "$$partitions" --replication-factor 1 $$extra
+        done
+        echo "Topics disponibles:"
+        $$BIN --bootstrap-server $$BS --list
+    networks:
+      - aml-net
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: aml-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: aml-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    networks:
+      - aml-net
+
+  injector:
+    build: ./services/injector
+    image: aml-detect/injector:local
+    container_name: aml-injector
+    profiles: ["inject"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-transactions.raw}
+      SAMPLE: ${SAMPLE:-dev_week}
+      REPLAY_MODE: ${REPLAY_MODE:-rate}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-50}
+      SPEED_FACTOR: ${SPEED_FACTOR:-1000}
+      MAX_EVENTS: ${MAX_EVENTS:-0}
+      LOOP: ${LOOP:-false}
+      LOG_EVERY: ${LOG_EVERY:-1000}
+    volumes:
+      - ./samples:/data/samples:ro
+    networks:
+      - aml-net
+
+volumes:
+  kafka-data:
+
+networks:
+  aml-net:
+    name: aml-net
