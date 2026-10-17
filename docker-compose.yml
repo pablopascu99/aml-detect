@@ -106,6 +106,29 @@ services:
     networks:
       - aml-net
 
+  detector:
+    build: ./services/detector
+    image: aml-detect/detector:local
+    container_name: aml-detector
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_INPUT_TOPIC: ${KAFKA_INPUT_TOPIC:-transactions.raw}
+      KAFKA_OUTPUT_TOPIC: ${KAFKA_OUTPUT_TOPIC:-detections.raw}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-aml-detector}
+      INTEGRATION_ENABLED: ${INTEGRATION_ENABLED:-true}
+      INTEGRATION_AMOUNT_THRESHOLD: ${INTEGRATION_AMOUNT_THRESHOLD:-10000}
+      MERCHANT_PREFIX: ${MERCHANT_PREFIX:-M}
+      LOG_EVERY: ${LOG_EVERY:-1000}
+    restart: unless-stopped
+    networks:
+      - aml-net
+
 volumes:
   kafka-data:
 

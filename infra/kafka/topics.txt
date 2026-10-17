@@ -4,3 +4,4 @@
 # Para añadir un topic nuevo basta con añadir una línea y relanzar `docker compose up kafka-init`.
 
 transactions.raw 6 retention.ms=604800000 cleanup.policy=delete
+detections.raw 6 retention.ms=604800000 cleanup.policy=delete
