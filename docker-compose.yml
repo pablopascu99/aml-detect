@@ -110,8 +110,83 @@ services:
     networks:
       - aml-net
 
+  mongo:
+    image: mongo:7
+    container_name: aml-mongo
+    ports:
+      - "27017:27017"   # solo para inspección local; sin autenticación (entorno de desarrollo)
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ping: 1}).ok' | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - aml-net
+
+  mongo-ui:
+    image: mongo-express:1.0.2
+    container_name: aml-mongo-ui
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://mongo:27017/
+      ME_CONFIG_BASICAUTH: "false"
+    networks:
+      - aml-net
+
+  # Carga samples/*/enrichment.csv en MongoDB (upsert idempotente). Se ejecuta una vez por `up`.
+  mongo-seed:
+    build: ./services/enricher
+    image: aml-detect/enricher:local
+    container_name: aml-mongo-seed
+    command: ["enricher.seed"]
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: ${MONGO_DB:-aml}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-enrichment}
+      ENRICHMENT_GLOB: /data/samples/*/enrichment.csv
+      # true = vaciar la colección antes de cargar (útil tras regenerar el dataset)
+      SEED_DROP_FIRST: ${SEED_DROP_FIRST:-false}
+    volumes:
+      - ./samples:/data/samples:ro
+    networks:
+      - aml-net
+
+  enricher:
+    build: ./services/enricher
+    image: aml-detect/enricher:local
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      mongo-seed:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      INPUT_TOPIC: ${KAFKA_TOPIC:-transactions.raw}
+      OUTPUT_TOPIC: ${ENRICHED_TOPIC:-transactions.enriched}
+      DLQ_TOPIC: ${ENRICHED_DLQ_TOPIC:-transactions.enriched.dlq}
+      CONSUMER_GROUP: enricher
+      BATCH_SIZE: ${ENRICHER_BATCH_SIZE:-500}
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: ${MONGO_DB:-aml}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-enrichment}
+      LOG_EVERY: ${LOG_EVERY:-1000}
+    restart: unless-stopped
+    networks:
+      - aml-net
+
 volumes:
   kafka-data:
+  mongo-data:
 
 networks:
   aml-net:

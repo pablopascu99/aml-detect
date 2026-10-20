@@ -94,6 +94,7 @@ def build_event(record, event_time):
         "timestamp": event_time.isoformat(timespec="milliseconds"),
         "type": record["type"],
         "amount": record["amount"],
+        "currency": record.get("currency") or "EUR",
         "category": record["category"],
         "nameOrig": record["nameOrig"],
         "nameDest": record["nameDest"],

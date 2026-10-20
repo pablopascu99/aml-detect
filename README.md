@@ -1,40 +1,45 @@
 # aml-detect
 
-Plataforma de detección AML basada en microservicios sobre Kafka. Este repositorio contiene la infraestructura (Kafka + UI), el inyector de transacciones en streaming y los datos de muestra.
+Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI), el inyector de transacciones en streaming, el motor de enriquecimiento y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
 
 ```mermaid
 flowchart LR
     S[(samples/*/transactions.csv)] --> I[injector]
     I -->|JSON, key=nameOrig| T[[transactions.raw]]
-    T -.->|futuro| E[enricher]
-    E -.-> T2[[transactions.enriched]]
-    T2 -.-> D[detector]
+    T --> E[enricher]
+    M[(MongoDB aml.enrichment)] --> E
+    SE[(samples/*/enrichment.csv)] -->|mongo-seed| M
+    E -->|encontrado| T2[[transactions.enriched]]
+    E -->|no encontrado / inválido| DLQ[[transactions.enriched.dlq]]
+    T2 -.->|futuro| D[detector]
     D -.-> A[[alerts]]
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
-    T --- K
+    MUI[Mongo Express :8081] --- M
 ```
 
 ## Estructura
 
 ```text
-docker-compose.yml        # Kafka (KRaft), creación de topics, Kafbat UI, injector
-.env.example              # parámetros del injector
+docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, injector
+.env.example              # parámetros de los servicios
 infra/kafka/topics.txt    # topics declarados (uno por línea)
-services/injector/        # microservicio Python que publica las transacciones
-samples/                  # recortes ligeros del dataset (ver source/README.md §8)
-source/                   # preparación del dataset completo (no versionado)
+services/injector/        # publica las transacciones en transactions.raw
+services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
+samples/                  # recortes ligeros del dataset (ver source/README.md §9)
+source/                   # preparación y europeización del dataset completo (no versionado salvo scripts y reference/)
 ```
 
 ## Arranque
 
 ```bash
-docker compose up -d                  # kafka + kafka-init (topics) + kafka-ui
+docker compose up -d                          # kafka + topics + kafka-ui + mongo + mongo-ui + mongo-seed + enricher
 docker compose --profile inject up injector   # lanza el inyector con la config de .env
 ```
 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
-- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`.
-- Datos persistidos en el volumen `kafka-data`; `docker compose down -v` lo borra.
+- Mongo Express: <http://localhost:8081> (base `aml`, colección `enrichment`).
+- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`.
+- Datos persistidos en los volúmenes `kafka-data` y `mongo-data`; `docker compose down -v` los borra.
 
 ## Topics
 
@@ -43,8 +48,10 @@ Se declaran en [infra/kafka/topics.txt](infra/kafka/topics.txt) y los crea el se
 | Topic | Particiones | Clave | Productor | Descripción |
 |---|---|---|---|---|
 | `transactions.raw` | 6 | `nameOrig` | injector | Transacciones tal como llegan, sin enriquecer |
+| `transactions.enriched` | 6 | `nameOrig` | enricher | Transacción original + bloque `enrichment` |
+| `transactions.enriched.dlq` | 1 | `nameOrig` | enricher | Eventos que no se pudieron enriquecer (retención 30 días) |
 
-Convención propuesta para los siguientes: `transactions.enriched`, `features.account`, `alerts`, `alerts.dlq`.
+Convención propuesta para los siguientes: `features.account`, `alerts`, `alerts.dlq`.
 
 ## Injector
 
@@ -56,16 +63,19 @@ Lee `samples/<SAMPLE>/transactions.csv` (ya ordenado cronológicamente) y public
 {
   "transaction_id": "tx_0000050761",
   "timestamp": "2026-10-16T09:12:03.512+00:00",
-  "type": "TRANSFER",
+  "type": "SEPA_CT",
   "amount": 1532.4,
+  "currency": "EUR",
   "category": "Housing",
-  "nameOrig": "C1234",
-  "nameDest": "C9876",
+  "nameOrig": "ES0955127736731093837369",
+  "nameDest": "PT12883903640536486306609",
   "oldbalanceOrg": 10000.0,
   "newbalanceOrig": 8467.6,
   "source": { "row_number": 50763, "timestamp": "2025-10-20T00:00:14" }
 }
 ```
+
+`type` toma los valores `SEPA_CT`, `SEPA_INST`, `SEPA_DD`, `CARD_POS`, `CARD_DEBIT`, `CASH_WITHDRAWAL`, `PAYMENT`. `nameOrig`/`nameDest` son IBAN sintéticos (o `CC-` + dígitos en países sin IBAN); la clave de partición sigue siendo `nameOrig`.
 
 `timestamp` es el instante de emisión (rebasado al reloj actual); el original queda en `source.timestamp` para trazabilidad. El timestamp del registro Kafka coincide con `timestamp`.
 
@@ -129,6 +139,61 @@ cd services/injector
 pip install -r requirements.txt
 KAFKA_BOOTSTRAP_SERVERS=localhost:9092 SAMPLES_DIR=../../samples SAMPLE=smoke_day python -m injector.main
 ```
+
+## Enricher
+
+Consume `transactions.raw`, busca el `transaction_id` en MongoDB (`aml.enrichment`) y publica el evento original con un bloque `enrichment` en `transactions.enriched`. Es stateless: se puede escalar con `docker compose up -d --scale enricher=3` (consumer group `enricher`, hasta 6 instancias útiles por las 6 particiones). La clave del mensaje se conserva, así que el orden por cuenta se mantiene.
+
+### Datos de referencia (MongoDB)
+
+El job `mongo-seed` carga todos los `samples/*/enrichment.csv` en la colección `enrichment` con upsert por `_id = transaction_id`; es idempotente y se ejecuta en cada `docker compose up`. Si añades o regeneras un recorte, basta con `docker compose up mongo-seed`; tras regenerar el dataset entero usa `SEED_DROP_FIRST=true docker compose up mongo-seed` para eliminar documentos obsoletos. El documento conserva la estructura anidada del `metadata` original más la dimensión geográfica europea:
+
+```json
+{
+  "_id": "tx_0000031504",
+  "location": { "city": "Cork", "region": "Munster", "country": "IE", "postcode": "T12 I8H7" },
+  "counterparty": { "country": "CH", "is_eu": false, "is_high_risk_third_country": false },
+  "is_cross_border": true,
+  "device": { "type": "Mobile", "os": "Android", "ip_address": "142.199.240.217" },
+  "payment_method": "IBAN",
+  "risk_indicators": { "amount_vs_average": 0.18, "customer_risk_score": 100.0, "category_risk": "medium", "risk_score": 68.28, "unusual_time": false, "unusual_location": false },
+  "network_metrics": { "sender_degree": 49, "sender_clustering": 0.0 },
+  "merchant": null,
+  "_meta": { "source_sample": "smoke_day", "loaded_at": "..." }
+}
+```
+
+`location` es la residencia de la cuenta origen (fija por cuenta); `counterparty` describe la cuenta destino, con `is_high_risk_third_country` según la lista de la Comisión ([source/reference/high_risk_third_countries.txt](source/reference/high_risk_third_countries.txt)). `merchant` es `null` en ~73% de las transacciones. `_meta` no se propaga al evento.
+
+### Evento (`schema: transaction.enriched.v1` en cabecera)
+
+El evento de `transactions.raw` íntegro más:
+
+```json
+{
+  "...": "campos de transaction.raw.v1",
+  "enrichment": { "location": {}, "counterparty": {}, "is_cross_border": true, "device": {}, "payment_method": "", "risk_indicators": {}, "network_metrics": {}, "merchant": null },
+  "enriched_at": "2026-10-16T16:40:12.345+00:00"
+}
+```
+
+### Dead letter queue
+
+Un evento va a `transactions.enriched.dlq` (y **no** a `transactions.enriched`) cuando no hay documento para su `transaction_id` (`reason: enrichment_not_found`, típico al inyectar un fichero fuera de `samples/` sin haber cargado su enrichment) o cuando el payload no es JSON válido / no tiene `transaction_id` (`reason: invalid_event`). El mensaje DLQ incluye `reason`, `detail`, `source` (topic/partición/offset) y `original` (el evento tal cual), con cabecera `reason` para filtrar en Kafka UI.
+
+### Garantías
+
+At-least-once: lee lotes (`BATCH_SIZE`, por defecto 500), hace una sola consulta `$in` a MongoDB por lote, produce, espera la confirmación de todas las escrituras y solo entonces hace commit del offset. Si el servicio cae a mitad de un lote, ese lote se reprocesa y puede duplicar eventos en `transactions.enriched`: **los consumidores aguas abajo deben ser idempotentes por `transaction_id`**.
+
+### Variables
+
+| Variable | Por defecto | Significado |
+|---|---|---|
+| `INPUT_TOPIC` / `OUTPUT_TOPIC` / `DLQ_TOPIC` | `transactions.raw` / `transactions.enriched` / `transactions.enriched.dlq` | Topics |
+| `CONSUMER_GROUP` | `enricher` | Grupo de consumo |
+| `BATCH_SIZE` | `500` | Mensajes por lote (una consulta a Mongo por lote) |
+| `MONGO_URI` / `MONGO_DB` / `MONGO_COLLECTION` | `mongodb://mongo:27017` / `aml` / `enrichment` | Almacén de referencia |
+| `ENRICHMENT_GLOB` (solo seed) | `/data/samples/*/enrichment.csv` | Ficheros a cargar |
 
 ## Dataset
 

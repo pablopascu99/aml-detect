@@ -2,19 +2,27 @@
 
 Este directorio contiene la versión procesada del dataset bancario simulado para tareas de AML. La idea es separar claramente la fuente original, las transacciones normalizadas, el enriquecimiento derivado del metadata, las etiquetas y el informe de validación.
 
+El dataset original (AMLNet v2) está ambientado en Australia. Como el sistema se enmarca en el régimen europeo (AMLR/AMLD, supervisión de AMLA), se aplica una **etapa de europeización** que lo traslada a un contexto UE conservando ids, etiquetas e importes. Está descrita en la sección 8.
+
 ## Estructura del proyecto
 
 ```text
-samples/                      # recortes ligeros versionados en git (ver sección 8)
+samples/                      # recortes ligeros versionados en git (ver sección 9)
 ├── smoke_day/
 ├── dev_week/
-└── laundering_cases/
+├── laundering_cases/
+└── realtime_week/
 source/
-├── prepare_aml_dataset.py
-├── make_samples.py
+├── prepare_aml_dataset.py    # 1) original -> capas normalizadas (contexto AU)
+├── europeanize.py            # 2) capas AU -> capas UE (sobrescribe)
+├── eu_catalog.py             #    catálogo de países, ciudades, raíles y cuotas
+├── make_samples.py           # 3) recortes para desarrollo
 ├── README.md
 ├── original/
 │   └── AMLNet_v2_transactions.csv
+├── reference/                # versionado
+│   ├── high_risk_third_countries.txt
+│   └── account_directory.csv # id original <-> IBAN, país, ciudad
 ├── transactions/
 │   ├── transactions.csv
 │   └── transactions.parquet
@@ -27,7 +35,8 @@ source/
 │   ├── typology_details.csv
 │   └── typology_details.parquet
 └── validation/
-    └── quality_report.json
+    ├── quality_report.json
+    └── europeanization_report.json
 ```
 
 ## 1. Fuente original
@@ -52,11 +61,12 @@ La carpeta `transactions` contiene lo que el sistema suele recibir como entrada 
 - `transaction_id`: identificador único de cada fila.
 - `source_row_number`: línea original del CSV fuente.
 - `timestamp`: fecha y hora extraída del metadata.
-- `type`: tipo de operación.
+- `type`: raíl de pago europeo (`SEPA_CT`, `SEPA_INST`, `SEPA_DD`, `CARD_POS`, `CARD_DEBIT`, `CASH_WITHDRAWAL`, `PAYMENT`).
 - `amount`: importe.
+- `currency`: `EUR`.
 - `category`: categoría de la transacción.
-- `nameOrig`: cuenta origen.
-- `nameDest`: cuenta destino.
+- `nameOrig`: IBAN de la cuenta origen.
+- `nameDest`: IBAN de la cuenta destino (cliente o comercio).
 - `oldbalanceOrg`: saldo anterior del origen.
 - `newbalanceOrig`: saldo final del origen.
 
@@ -81,14 +91,15 @@ La carpeta `enrichment` contiene la información extraída del campo `metadata`,
 ### Columnas principales
 
 - `transaction_id`
-- `city`
-- `state`
-- `country`
-- `postcode`
+- `city`, `region`, `country`, `postcode`: residencia de la cuenta origen (fija por cuenta).
+- `counterparty_country`: país de la cuenta destino.
+- `counterparty_is_eu`: destino en UE/EEE.
+- `counterparty_is_high_risk`: destino en un tercer país de alto riesgo según la lista de la Comisión (`reference/high_risk_third_countries.txt`).
+- `is_cross_border`: `country != counterparty_country`.
 - `device_type`
 - `device_os`
 - `ip_address`
-- `payment_method`
+- `payment_method`: `IBAN`, `PROXY` (alias tipo Bizum / MB WAY) o `CARD`.
 - `amount_vs_average`
 - `customer_risk_score`
 - `category_risk`
@@ -185,13 +196,65 @@ Su función es:
 7. guardar los resultados en CSV y Parquet;
 8. generar el informe de validación.
 
-Ejecución (desde cualquier directorio; las rutas se resuelven respecto al script):
+Ejecución completa (desde cualquier directorio; las rutas se resuelven respecto al script). El orden importa: `europeanize.py` se niega a ejecutarse sobre capas ya europeizadas, así que ante cualquier cambio se repite la cadena desde el principio.
 
 ```bash
-python prepare_aml_dataset.py
+python prepare_aml_dataset.py   # original -> capas normalizadas (AU)
+python europeanize.py           # capas AU -> capas UE
+python make_samples.py          # recortes para desarrollo
 ```
 
-## 8. Muestras para desarrollo (`../samples`)
+## 8. Europeización del dataset
+
+### Por qué
+
+AMLNet v2 simula un banco australiano: ciudades y estados de Australia, raíles BPAY/OSKO/NPP/EFTPOS, identificadores BSB/PayID e importes en AUD. El sistema se diseña para el marco europeo (Reglamento (UE) 2024/1624 —AMLR—, Directiva (UE) 2024/1640 y supervisión de AMLA, Reglamento (UE) 2024/1620), donde las reglas giran en torno a conceptos que el dataset original no tenía: Estado miembro de origen y destino, operaciones transfronterizas, terceros países de alto riesgo, límite de efectivo y umbrales en euros. `europeanize.py` traslada el dataset a ese contexto.
+
+### Principios
+
+1. **Transformación determinista, no regeneración.** Mismos `transaction_id`, mismas etiquetas, mismas tipologías, mismo grafo de cuentas. Semilla fija (`SEED = 42`); el original queda intacto en `original/`.
+2. **Importes: reetiquetados a EUR, no convertidos.** El generador construyó el *structuring* alrededor del umbral de 10.000 AUD (umbral de reporte de AUSTRAC); la mediana de esas operaciones es ~5.800 y el p75 ~9.200. El AMLR fija el límite de pagos en efectivo y el umbral de diligencia debida en operaciones ocasionales también en **10.000 €** (art. 80 y art. 19). Convertir con tipo de cambio (~0,6) habría desplazado el patrón a 3.500-5.500 € y destruido la *threshold proximity*. Tratando los números como euros la tipología se conserva íntegra.
+3. **Un país y una ciudad por cuenta.** En el original la ubicación era aleatoria por transacción y `unusual_location` siempre `False`. Ahora cada cuenta tiene residencia fija y la transacción la hereda; eso hace posibles reglas de riesgo geográfico y de fan-in/fan-out por país.
+4. **Países asignados por comunidades del grafo.** Si se asignara país al azar, solo ~22% de las transferencias serían domésticas. Se detectan comunidades (Louvain, modularidad 0,32, 20 comunidades) y cada comunidad entera va a un país según cuotas objetivo (`EU_TARGET_SHARES`), de modo que las relaciones densas quedan dentro de un mismo país. Las comunidades más pequeñas (~6% de las cuentas) se asignan a terceros países; entre ellas, las de mayor densidad de destinos de blanqueo van a jurisdicciones de alto riesgo. Es un sesgo deliberado y leve (destino de alto riesgo: 1,8% global frente a 2,6% en blanqueo), documentado en `validation/europeanization_report.json`.
+5. **Sin país sede.** Las cuentas se reparten por nueve Estados miembros; el conjunto se lee como la cartera de un grupo paneuropeo. Consecuencia: ~39% de las operaciones son domésticas y ~96% tienen contraparte en UE/EEE. Si se quisiera una entidad de un solo país bastaría con concentrar `EU_TARGET_SHARES`.
+6. **Comercios.** Cada comercio (`M...`) se ubica en un país sorteado proporcionalmente a dónde residen sus pagadores; al ser compartidos por todas las comunidades, una parte notable de los pagos con tarjeta resulta transfronteriza (comercio online).
+
+### Tabla de correspondencia
+
+| Dimensión | Original (AU) | Europeizado |
+|---|---|---|
+| `type` | `TRANSFER` | `SEPA_CT` |
+| | `OSKO`, `NPP` | `SEPA_INST` |
+| | `BPAY` | `SEPA_DD` |
+| | `EFTPOS` | `CARD_POS` |
+| | `DEBIT` | `CARD_DEBIT` |
+| | `CASH_OUT` | `CASH_WITHDRAWAL` |
+| | `PAYMENT` | `PAYMENT` |
+| `payment_method` | `BSB_Account` / `PayID` / `CardNumber` | `IBAN` / `PROXY` / `CARD` |
+| `nameOrig`, `nameDest` | `C1234`, `M99` | IBAN sintético con dígitos de control válidos (mod 97); en países sin IBAN, `CC-` + 16 dígitos. Correspondencia en `reference/account_directory.csv` |
+| `merchant_id` | `M757` (aleatorio, distinto de `nameDest` en el 99,9% de las filas) | IBAN de `nameDest`: el comercio real de la operación. `merchant_category` siempre coincide con `category` y `risk_level`/`avg_transaction` son una tabla por categoría, así que no se pierde información |
+| `city`, `state`, `postcode` | Sydney/NSW/2xxx… | `city`, `region`, `postcode` del país de la cuenta origen, con formatos postales nacionales |
+| `country` | `Australia` | ISO-3166 alpha-2 de la cuenta origen |
+| nuevas | — | `currency`, `counterparty_country`, `counterparty_is_eu`, `counterparty_is_high_risk`, `is_cross_border` |
+| `integration_location` | ciudad AU | ciudad de la cuenta origen |
+| importes, saldos, timestamps, dispositivos, IPs, indicadores de riesgo, métricas de red, etiquetas | sin cambios | sin cambios |
+
+Países en uso: UE `ES FR DE IT PT NL BE IE AT`; terceros países `GB CH US` (y `MA TR` en catálogo); alto riesgo `MC VE` (y `NG LB VN ZA` en catálogo). Cuáles se materializan depende del número de comunidades pequeñas disponibles. La lista de alto riesgo está en `reference/high_risk_third_countries.txt` con la fecha de la revisión aplicada; **debe verificarse contra la lista vigente** antes de cualquier uso regulatorio.
+
+### Resultado (`validation/europeanization_report.json`)
+
+- 10.000 clientes y 1.000 comercios en 14 países.
+- Operaciones domésticas: 39% (47% en las de blanqueo).
+- Contraparte en UE/EEE: 96%.
+- Contraparte en tercer país de alto riesgo: 1,8% (2,6% en blanqueo).
+
+### Limitaciones
+
+- La cuota doméstica está limitada por la estructura del grafo original; no se puede subir sin un país dominante o sin alterar las relaciones entre cuentas.
+- Las IPs no se geolocalizan al país de la cuenta.
+- Los umbrales del AMLR distintos de 10.000 € (p. ej. 1.000 € en transferencias de criptoactivos, Reglamento (UE) 2023/1113) no tienen reflejo específico en el generador.
+
+## 9. Muestras para desarrollo (`../samples`)
 
 Los ficheros completos (~1,1M filas, >1 GB con el original) no se suben al repositorio; están excluidos en `.gitignore`. Para desarrollar y probar el sistema y el inyector se generan tres recortes representativos con:
 
@@ -217,7 +280,7 @@ Uso recomendado:
 
 Los recortes se definen en el diccionario `SAMPLES` de `make_samples.py`; añadir otra ventana temporal o criterio es una línea.
 
-## 9. Cómo usarlo para empezar con AML
+## 10. Cómo usarlo para empezar con AML
 
 La recomendación inicial es trabajar con estas tres capas:
 
@@ -234,7 +297,7 @@ A partir de ahí se pueden generar features dinámicas como:
 - patrones de reenvío;
 - secuencias de transferencias entre cuentas.
 
-## 10. Observación importante
+## 11. Observación importante
 
 Este dataset es útil para prototipos, análisis y primeras reglas AML, pero conviene mantener separadas estas capas:
 
@@ -245,7 +308,7 @@ Este dataset es útil para prototipos, análisis y primeras reglas AML, pero con
 
 Eso ayuda a evitar fugas de información y hace el pipeline más realista.
 
-## 11. Objetivo
+## 12. Objetivo
 
 La estructura principal es:
 

@@ -1,0 +1,33 @@
+# Terceros países de alto riesgo según la lista de la Comisión Europea
+# (Reglamento Delegado (UE) 2016/1675 y modificaciones; última revisión aplicada: Reglamento
+# Delegado (UE) 2025/1184). Un código ISO-3166 alpha-2 por línea. Solo se usan en el dataset
+# sintético los que tienen catálogo de ciudades en europeanize.py; el resto se conservan como
+# referencia para la regla is_high_risk_third_country.
+# Verificar contra la lista vigente antes de cualquier uso regulatorio.
+AF
+AO
+BF
+CI
+CM
+CD
+DZ
+HT
+IR
+KE
+KP
+LA
+LB
+MC
+ML
+MM
+MZ
+NA
+NG
+NP
+SS
+SY
+TZ
+VE
+VN
+YE
+ZA

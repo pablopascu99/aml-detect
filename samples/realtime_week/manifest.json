@@ -1,32 +1,33 @@
 {
   "name": "realtime_week",
-  "description": "Ventana rodante de 7 dias que empieza hoy menos 1 ano (2025-10-16 a 2025-10-23). Para REPLAY_MODE=realtime; regenerar cada semana.",
-  "rows": 42070,
-  "timestamp_min": "2025-10-16T00:00:12",
-  "timestamp_max": "2025-10-22T23:59:44",
-  "accounts_orig": 8509,
-  "accounts_dest": 9099,
-  "laundering_rows": 76,
+  "description": "Ventana rodante de 7 dias que empieza hoy menos 1 ano (2025-10-19 a 2025-10-26). Para REPLAY_MODE=realtime; regenerar cada semana.",
+  "rows": 42019,
+  "timestamp_min": "2025-10-19T00:00:19",
+  "timestamp_max": "2025-10-25T23:59:12",
+  "accounts_orig": 8702,
+  "accounts_dest": 9130,
+  "laundering_rows": 84,
   "typologies": {
-    "layering": 55,
-    "structuring": 21
+    "layering": 58,
+    "structuring": 20,
+    "integration": 6
   },
   "files": {
     "transactions.csv": {
-      "rows": 42070,
-      "bytes": 5132486
+      "rows": 42019,
+      "bytes": 6998424
     },
     "enrichment.csv": {
-      "rows": 42070,
-      "bytes": 6780178
+      "rows": 42019,
+      "bytes": 7745644
     },
     "labels.csv": {
-      "rows": 42070,
-      "bytes": 1303013
+      "rows": 42019,
+      "bytes": 1301252
     },
     "typology_details.csv": {
-      "rows": 76,
-      "bytes": 35919
+      "rows": 84,
+      "bytes": 38538
     }
   }
 }
