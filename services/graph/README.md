@@ -30,8 +30,8 @@ graph LR
 |---|---|---|---|
 | `Country` | `code` (ISO-3166-2) | `is_eu`, `is_high_risk_third_country` | `source/reference/account_directory.csv` |
 | `City` | `key` = `país\|ciudad` | `name`, `region`, `country` | ídem |
-| `Account` + `Customer` o `Merchant` | `iban` | `account_id` (id original), `kind`, `country`, `postcode`, `community` (comunidad Louvain usada en la europeización) | ídem |
-| `Transaction` | `transaction_id` | `timestamp` (datetime con zona), `type`, `amount`, `currency`, `category`, `oldbalance_orig`, `newbalance_orig`, `payment_method`, `is_cross_border`, `counterparty_is_eu`, `counterparty_is_high_risk`, `device_type`, `device_os`, `ip_address`, `amount_vs_average`, `customer_risk_score`, `category_risk`, `risk_score`, `unusual_time`, `unusual_location`, `sender_degree`, `sender_clustering`, `merchant_category`, `merchant_risk_level`, `merchant_avg_transaction`, `source_row_number` | `samples/<x>/transactions.csv` + `enrichment.csv` |
+| `Account` + `Customer` o `Merchant` | `iban` | `kind`, `country`, `postcode`, `community` (comunidad Louvain usada en la europeización) | ídem |
+| `Transaction` | `transaction_id` | `timestamp` (datetime con zona), `source_timestamp` (fecha original del dataset), `type`, `amount`, `currency`, `category`, `oldbalance_orig`, `newbalance_orig`, `payment_method`, `is_cross_border`, `counterparty_is_eu`, `counterparty_is_high_risk`, `device_type`, `device_os`, `ip_address`, `amount_vs_average`, `customer_risk_score`, `category_risk`, `risk_score`, `unusual_time`, `unusual_location`, `sender_degree`, `sender_clustering`, `merchant_category`, `merchant_risk_level`, `merchant_avg_transaction` | `transactions.enriched` (o `samples/<x>/transactions.csv` + `enrichment.csv` en batch) |
 
 ### Relaciones
 
@@ -50,13 +50,14 @@ graph LR
 - **Dos ejes temporales.** `Transaction.timestamp` es el instante del evento en el stream (rebasado al reloj actual por el inyector) y es el que deben usar las ventanas del detector; `Transaction.source_timestamp` conserva la fecha original del dataset para trazabilidad. La carga batch desde `samples/` solo tiene la fecha original, así que no conviene mezclar batch y stream en el mismo grafo sin `GRAPH_RESET`.
 - **IP y dispositivo como propiedades, no nodos.** En el dataset las IPs son prácticamente únicas por transacción (1.089.859 IPs para 1.090.000 operaciones, 141 compartidas entre cuentas) y el dispositivo son 12 combinaciones tipo/SO: como nodos solo añadirían ruido. Si un dataset futuro tuviera IPs reutilizadas, bastaría con añadir `(:Transaction)-[:FROM_IP]->(:IP)` en `schema.py`.
 - **Comercios son `Account`.** `nameDest` de un pago a comercio es el IBAN del comercio, así que vive en el mismo espacio de identificadores con etiqueta `Merchant`. La categoría y el nivel de riesgo del comercio varían por operación en el generador, por eso van en `Transaction` (`merchant_*`).
+- **Sin identificadores del dataset original.** El id original de AMLNet (`C9666`, `M757`) y el número de fila del CSV fuente no se cargan: en producción no existirían y en el grafo solo confunden (parecen ids australianos). El único identificador de cuenta es el IBAN. La correspondencia IBAN ↔ id original queda fuera del sistema, en `source/reference/account_directory.csv`, igual que las etiquetas.
 - **Etiquetas de verdad conocida fuera del grafo.** Ni `isMoneyLaundering` ni la tipología se cargan; la evaluación del detector se hace cruzando `transaction_id` con `samples/<x>/labels.csv`.
 - **Timestamps con zona.** Los CSV traen hora local naive; el cargador la etiqueta con `SOURCE_TIMEZONE` (`Europe/Madrid`), de modo que `datetime` en Neo4j es correcto incluso con el cambio de hora (la semana `dev_week` pasa de `+02:00` a `+01:00` el 26 de octubre).
 - **Idempotencia.** Todo es `MERGE` por clave; relanzar la carga no duplica nada. Las cuentas que aparezcan en transacciones pero no en el directorio las crea el `graph-loader` con el país y la ciudad del enrichment (origen) o solo el país (destino).
 
 ### Constraints e índices
 
-Unicidad: `Country.code`, `City.key`, `Account.iban`, `Transaction.transaction_id`. Índices: `Account.account_id`, `Account.kind`, `Transaction.timestamp`, `Transaction.type`, `Transaction.amount`, `Transaction.category`.
+Unicidad: `Country.code`, `City.key`, `Account.iban`, `Transaction.transaction_id`. Índices: `Account.kind`, `Transaction.timestamp`, `Transaction.type`, `Transaction.amount`, `Transaction.category`.
 
 ## 2. Despliegue
 
@@ -136,6 +137,7 @@ NEO4J_URI=bolt://localhost:7687 KAFKA_BOOTSTRAP_SERVERS=localhost:9092 python -m
 
 ## 4. Validación y consultas de ejemplo
 
+- [cypher/explore.cypher](cypher/explore.cypher): consultas **visuales** para Neo4j Browser: metamodelo con `CALL db.schema.visualization()`, muestra de N nodos, caminos completos país→cuenta→transacción→cuenta→país, vecindario de una cuenta, red agregada `TRANSFERRED_TO`, flujos a alto riesgo y lo último recibido por el stream. Devuelven nodos/relaciones, no tablas; pégalas en Browser para ver el dibujo.
 - [cypher/loader_checks.cypher](cypher/loader_checks.cypher): recuentos, ejes temporales y comprobación de que los agregados incrementales coinciden con el recálculo desde `SENT`/`TO`.
 - [cypher/validation.cypher](cypher/validation.cypher): una consulta por tipología.
 - [cypher/examples.cypher](cypher/examples.cypher): patrones más elaborados y uso de GDS.

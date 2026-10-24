@@ -31,7 +31,6 @@ def event_to_row(event, source_tz="Europe/Madrid"):
         "category": event.get("category"),
         "oldbalance_orig": event.get("oldbalanceOrg"),
         "newbalance_orig": event.get("newbalanceOrig"),
-        "source_row_number": _get(event, "source", "row_number"),
         "payment_method": enrichment.get("payment_method"),
         "is_cross_border": enrichment.get("is_cross_border"),
         "counterparty_is_eu": counterparty.get("is_eu"),

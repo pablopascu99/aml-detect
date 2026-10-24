@@ -88,7 +88,7 @@ def load_directory(session, path):
     run_batches(session, schema.MERGE_CITIES, cities.values(), "City")
     accounts = (
         {
-            "iban": row["iban"], "account_id": row["account_id"], "kind": row["kind"], "country": row["country"],
+            "iban": row["iban"], "kind": row["kind"], "country": row["country"],
             "postcode": row["postcode"], "community": _int(row["community"]), "city_key": f"{row['country']}|{row['city']}",
         }
         for row in directory
@@ -109,7 +109,6 @@ def transaction_rows(transactions_path, enrichment_path):
             "category": tx["category"],
             "oldbalance_orig": _float(tx["oldbalanceOrg"]),
             "newbalance_orig": _float(tx["newbalanceOrig"]),
-            "source_row_number": _int(tx["source_row_number"]),
             "payment_method": _text(en.get("payment_method")),
             "is_cross_border": _bool(en.get("is_cross_border")),
             "counterparty_is_eu": _bool(en.get("counterparty_is_eu")),

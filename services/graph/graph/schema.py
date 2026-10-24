@@ -8,7 +8,6 @@ CONSTRAINTS = [
 ]
 
 INDEXES = [
-    "CREATE INDEX account_id IF NOT EXISTS FOR (a:Account) ON (a.account_id)",
     "CREATE INDEX account_kind IF NOT EXISTS FOR (a:Account) ON (a.kind)",
     "CREATE INDEX tx_timestamp IF NOT EXISTS FOR (t:Transaction) ON (t.timestamp)",
     "CREATE INDEX tx_type IF NOT EXISTS FOR (t:Transaction) ON (t.type)",
@@ -35,7 +34,7 @@ MERGE (c)-[:IN_COUNTRY]->(country)
 MERGE_ACCOUNTS = """
 UNWIND $rows AS r
 MERGE (a:Account {iban: r.iban})
-SET a.account_id = r.account_id, a.kind = r.kind, a.country = r.country,
+SET a.kind = r.kind, a.country = r.country,
     a.postcode = r.postcode, a.community = r.community
 FOREACH (_ IN CASE WHEN r.kind = 'merchant' THEN [1] ELSE [] END | SET a:Merchant)
 FOREACH (_ IN CASE WHEN r.kind = 'customer' THEN [1] ELSE [] END | SET a:Customer)
