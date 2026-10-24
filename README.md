@@ -1,40 +1,51 @@
 # aml-detect
 
-Plataforma de detección AML basada en microservicios sobre Kafka. Este repositorio contiene la infraestructura (Kafka + UI), el inyector de transacciones en streaming y los datos de muestra.
+Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI), el inyector de transacciones en streaming, el motor de enriquecimiento y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
 
 ```mermaid
 flowchart LR
     S[(samples/*/transactions.csv)] --> I[injector]
     I -->|JSON, key=nameOrig| T[[transactions.raw]]
-    T -.->|futuro| E[enricher]
-    E -.-> T2[[transactions.enriched]]
-    T2 -.-> D[detector]
+    T --> E[enricher]
+    M[(MongoDB aml.enrichment)] --> E
+    SE[(samples/*/enrichment.csv)] -->|mongo-seed| M
+    E -->|encontrado| T2[[transactions.enriched]]
+    E -->|no encontrado / inválido| DLQ[[transactions.enriched.dlq]]
+    SE -->|neo4j-seed: cuentas y geografía| G[(Neo4j<br/>grafo de cuentas y transacciones)]
+    T2 -->|graph-loader| G
+    G -.-> D[detector]
+    T2 -.->|futuro| D
     D -.-> A[[alerts]]
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
-    T --- K
+    MUI[Mongo Express :8081] --- M
+    NB[Neo4j Browser :7474] --- G
 ```
 
 ## Estructura
 
 ```text
-docker-compose.yml        # Kafka (KRaft), creación de topics, Kafbat UI, injector
-.env.example              # parámetros del injector
+docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, injector
+.env.example              # parámetros de los servicios
 infra/kafka/topics.txt    # topics declarados (uno por línea)
-services/injector/        # microservicio Python que publica las transacciones
-samples/                  # recortes ligeros del dataset (ver source/README.md §8)
-source/                   # preparación del dataset completo (no versionado)
+services/injector/        # publica las transacciones en transactions.raw
+services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
+services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
+samples/                  # recortes ligeros del dataset (ver source/README.md §9)
+source/                   # preparación y europeización del dataset completo (no versionado salvo scripts y reference/)
 ```
 
 ## Arranque
 
 ```bash
-docker compose up -d                  # kafka + kafka-init (topics) + kafka-ui
+docker compose up -d                          # kafka + topics + kafka-ui + mongo + mongo-ui + mongo-seed + enricher + neo4j + neo4j-seed + graph-loader
 docker compose --profile inject up injector   # lanza el inyector con la config de .env
 ```
 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
-- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`.
-- Datos persistidos en el volumen `kafka-data`; `docker compose down -v` lo borra.
+- Mongo Express: <http://localhost:8081> (base `aml`, colección `enrichment`).
+- Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
+- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
+- Datos persistidos en los volúmenes `kafka-data`, `mongo-data` y `neo4j-data`; `docker compose down -v` los borra.
 
 ## Topics
 
@@ -43,8 +54,10 @@ Se declaran en [infra/kafka/topics.txt](infra/kafka/topics.txt) y los crea el se
 | Topic | Particiones | Clave | Productor | Descripción |
 |---|---|---|---|---|
 | `transactions.raw` | 6 | `nameOrig` | injector | Transacciones tal como llegan, sin enriquecer |
+| `transactions.enriched` | 6 | `nameOrig` | enricher | Transacción original + bloque `enrichment` |
+| `transactions.enriched.dlq` | 1 | `nameOrig` | enricher | Eventos que no se pudieron enriquecer (retención 30 días) |
 
-Convención propuesta para los siguientes: `transactions.enriched`, `features.account`, `alerts`, `alerts.dlq`.
+Convención propuesta para los siguientes: `features.account`, `alerts`, `alerts.dlq`.
 
 ## Injector
 
@@ -56,16 +69,19 @@ Lee `samples/<SAMPLE>/transactions.csv` (ya ordenado cronológicamente) y public
 {
   "transaction_id": "tx_0000050761",
   "timestamp": "2026-10-16T09:12:03.512+00:00",
-  "type": "TRANSFER",
+  "type": "SEPA_CT",
   "amount": 1532.4,
+  "currency": "EUR",
   "category": "Housing",
-  "nameOrig": "C1234",
-  "nameDest": "C9876",
+  "nameOrig": "ES0955127736731093837369",
+  "nameDest": "PT12883903640536486306609",
   "oldbalanceOrg": 10000.0,
   "newbalanceOrig": 8467.6,
   "source": { "row_number": 50763, "timestamp": "2025-10-20T00:00:14" }
 }
 ```
+
+`type` toma los valores `SEPA_CT`, `SEPA_INST`, `SEPA_DD`, `CARD_POS`, `CARD_DEBIT`, `CASH_WITHDRAWAL`, `PAYMENT`. `nameOrig`/`nameDest` son IBAN sintéticos (o `CC-` + dígitos en países sin IBAN); la clave de partición sigue siendo `nameOrig`.
 
 `timestamp` es el instante de emisión (rebasado al reloj actual); el original queda en `source.timestamp` para trazabilidad. El timestamp del registro Kafka coincide con `timestamp`.
 
@@ -74,9 +90,49 @@ Lee `samples/<SAMPLE>/transactions.csv` (ya ordenado cronológicamente) y public
 | `REPLAY_MODE` | Comportamiento | Cuándo usarlo |
 |---|---|---|
 | `rate` | `EVENTS_PER_SECOND` eventos/seg, espaciado uniforme | Pruebas de carga y funcionales predecibles |
-| `accelerated` | Conserva los huecos entre transacciones originales divididos por `SPEED_FACTOR` | Reproducir la forma real del tráfico (picos diarios, noches) |
+| `accelerated` | Conserva los huecos entre transacciones originales divididos por `SPEED_FACTOR` | Reproducir la forma real del tráfico (picos diarios, noches) comprimido en minutos |
+| `realtime` | Velocidad 1x: cada transacción se emite cuando el reloj llega a su fecha/hora del dataset desplazada al calendario actual | Simular producción: el sistema recibe hoy lo que el banco recibió "hace un año" a la misma hora |
 
-Referencia: `dev_week` son 42k eventos ≈ 14 min a 50 ev/s, o ≈ 10 min a factor 1000. Ten en cuenta que en ambos modos el tiempo se comprime, así que una ventana "24h" del dataset equivale a 86 s a factor 1000.
+Referencia: `dev_week` son 42k eventos ≈ 14 min a 50 ev/s, o ≈ 10 min a factor 1000. En `rate` y `accelerated` el tiempo se comprime, así que una ventana "24h" del dataset equivale a 86 s a factor 1000. En `realtime` no hay compresión: un día de datos tarda un día.
+
+### Modo `realtime` (simulación de producción)
+
+**Qué hace.** El dataset va del 2025-10-13 al 2026-04-13. El inyector suma N años enteros a cada timestamp (por defecto N se calcula solo) y espera a que el reloj llegue a ese instante para publicar. Ejemplo: si hoy es 2026-10-16 y son las 13:05:02 (hora de Madrid), en ese momento se publica la transacción cuyo `timestamp` del dataset es `2025-10-16 13:05:02`. El evento sale con `timestamp = 2026-10-16T13:05:02+02:00` y el original en `source.timestamp`.
+
+**Cómo lanzarlo.**
+
+```bash
+# 1. Asegúrate de que el recorte cubre la fecha de hoy (ver manifest.json; se regenera cada semana)
+cat samples/realtime_week/manifest.json
+
+# 2. En .env
+REPLAY_MODE=realtime
+SAMPLE=realtime_week
+
+# 3. Lanza el inyector en segundo plano y déjalo correr
+docker compose --profile inject up -d injector
+docker compose logs -f injector
+```
+
+Al arrancar verás dos líneas clave:
+
+```text
+Realtime mapping: source +1 year(s) +0 day(s), timezone=Europe/Madrid, past events=skip
+Skipped 23410 past events; first live event scheduled at 2026-10-16T13:05:02+02:00
+```
+
+**Qué datos usar.** `samples/realtime_week` es una ventana rodante de 7 días que empieza en (hoy − 1 año). Quien tenga el dataset completo (`source/transactions/`, no versionado) la regenera y la sube con `python source/make_samples.py`; si la ventana ya no cubre la fecha actual el inyector saltará todos los eventos y terminará con `sent=0`. Cualquier otro recorte vale si contiene la fecha de hoy menos N años (por ejemplo `dev_week` servirá del 20 al 26 de octubre de 2026; `laundering_cases` cubre todo el rango pero con poca densidad). Para el dataset completo, `DATA_FILE=/ruta/transactions.csv`.
+
+**Variables específicas.**
+
+| Variable | Por defecto | Significado |
+|---|---|---|
+| `TIME_SHIFT_YEARS` | `auto` | Años que se suman al dataset. `auto` elige el menor N ≥ 1 que deja el final del fichero en el futuro (hoy: 1; a partir de mayo de 2027: 2). Un entero fijo fuerza el valor. |
+| `TIME_SHIFT_DAYS` | `0` | Días extra. Con `-1`, el 2025-10-16 (jueves) cae en 2026-10-15 (jueves): usa esto si tus reglas dependen del día de la semana. |
+| `SOURCE_TIMEZONE` | `Europe/Madrid` | Zona en la que se interpretan las horas del dataset. Con `UTC`, el 13:05 del dataset saldría a las 15:05 de Madrid en octubre. |
+| `REALTIME_PAST_EVENTS` | `skip` | Qué hacer al arrancar con lo que ya debería haber salido: `skip` lo ignora (comportamiento de producción); `emit` lo vuelca de golpe y después continúa en tiempo real (útil para que el sistema arranque con contexto del día). |
+
+Notas: `LOOP` se ignora en este modo; `MAX_EVENTS` cuenta solo eventos emitidos, no saltados; al terminar el fichero el contenedor sale con código 0 (usa `restart: unless-stopped` o relanza tras regenerar el recorte). El inyector respeta `SIGTERM` incluso durante esperas largas, así que `docker compose stop injector` es seguro.
 
 ### Variables
 
@@ -89,6 +145,69 @@ cd services/injector
 pip install -r requirements.txt
 KAFKA_BOOTSTRAP_SERVERS=localhost:9092 SAMPLES_DIR=../../samples SAMPLE=smoke_day python -m injector.main
 ```
+
+## Enricher
+
+Consume `transactions.raw`, busca el `transaction_id` en MongoDB (`aml.enrichment`) y publica el evento original con un bloque `enrichment` en `transactions.enriched`. Es stateless: se puede escalar con `docker compose up -d --scale enricher=3` (consumer group `enricher`, hasta 6 instancias útiles por las 6 particiones). La clave del mensaje se conserva, así que el orden por cuenta se mantiene.
+
+### Datos de referencia (MongoDB)
+
+El job `mongo-seed` carga todos los `samples/*/enrichment.csv` en la colección `enrichment` con upsert por `_id = transaction_id`; es idempotente y se ejecuta en cada `docker compose up`. Si añades o regeneras un recorte, basta con `docker compose up mongo-seed`; tras regenerar el dataset entero usa `SEED_DROP_FIRST=true docker compose up mongo-seed` para eliminar documentos obsoletos. El documento conserva la estructura anidada del `metadata` original más la dimensión geográfica europea:
+
+```json
+{
+  "_id": "tx_0000031504",
+  "location": { "city": "Cork", "region": "Munster", "country": "IE", "postcode": "T12 I8H7" },
+  "counterparty": { "country": "CH", "is_eu": false, "is_high_risk_third_country": false },
+  "is_cross_border": true,
+  "device": { "type": "Mobile", "os": "Android", "ip_address": "142.199.240.217" },
+  "payment_method": "IBAN",
+  "risk_indicators": { "amount_vs_average": 0.18, "customer_risk_score": 100.0, "category_risk": "medium", "risk_score": 68.28, "unusual_time": false, "unusual_location": false },
+  "network_metrics": { "sender_degree": 49, "sender_clustering": 0.0 },
+  "merchant": null,
+  "_meta": { "source_sample": "smoke_day", "loaded_at": "..." }
+}
+```
+
+`location` es la residencia de la cuenta origen (fija por cuenta); `counterparty` describe la cuenta destino, con `is_high_risk_third_country` según la lista de la Comisión ([source/reference/high_risk_third_countries.txt](source/reference/high_risk_third_countries.txt)). `merchant` es `null` en ~73% de las transacciones. `_meta` no se propaga al evento.
+
+### Evento (`schema: transaction.enriched.v1` en cabecera)
+
+El evento de `transactions.raw` íntegro más:
+
+```json
+{
+  "...": "campos de transaction.raw.v1",
+  "enrichment": { "location": {}, "counterparty": {}, "is_cross_border": true, "device": {}, "payment_method": "", "risk_indicators": {}, "network_metrics": {}, "merchant": null },
+  "enriched_at": "2026-10-16T16:40:12.345+00:00"
+}
+```
+
+### Dead letter queue
+
+Un evento va a `transactions.enriched.dlq` (y **no** a `transactions.enriched`) cuando no hay documento para su `transaction_id` (`reason: enrichment_not_found`, típico al inyectar un fichero fuera de `samples/` sin haber cargado su enrichment) o cuando el payload no es JSON válido / no tiene `transaction_id` (`reason: invalid_event`). El mensaje DLQ incluye `reason`, `detail`, `source` (topic/partición/offset) y `original` (el evento tal cual), con cabecera `reason` para filtrar en Kafka UI.
+
+### Garantías
+
+At-least-once: lee lotes (`BATCH_SIZE`, por defecto 500), hace una sola consulta `$in` a MongoDB por lote, produce, espera la confirmación de todas las escrituras y solo entonces hace commit del offset. Si el servicio cae a mitad de un lote, ese lote se reprocesa y puede duplicar eventos en `transactions.enriched`: **los consumidores aguas abajo deben ser idempotentes por `transaction_id`**.
+
+### Variables
+
+| Variable | Por defecto | Significado |
+|---|---|---|
+| `INPUT_TOPIC` / `OUTPUT_TOPIC` / `DLQ_TOPIC` | `transactions.raw` / `transactions.enriched` / `transactions.enriched.dlq` | Topics |
+| `CONSUMER_GROUP` | `enricher` | Grupo de consumo |
+| `BATCH_SIZE` | `500` | Mensajes por lote (una consulta a Mongo por lote) |
+| `MONGO_URI` / `MONGO_DB` / `MONGO_COLLECTION` | `mongodb://mongo:27017` / `aml` / `enrichment` | Almacén de referencia |
+| `ENRICHMENT_GLOB` (solo seed) | `/data/samples/*/enrichment.csv` | Ficheros a cargar |
+
+## Grafo (Neo4j)
+
+Base sobre la que trabajará el detector de tipologías. Modelo híbrido: `(:Account)-[:SENT]->(:Transaction)-[:TO]->(:Account)` con todos los atributos de la transacción y el enriquecimiento, más la arista agregada `(:Account)-[:TRANSFERRED_TO {count, total_amount, first_at, last_at}]->(:Account)` para caminos y ciclos; geografía en `(:Account)-[:LOCATED_IN]->(:City)-[:IN_COUNTRY]->(:Country)`. Neo4j 5.26 con APOC y Graph Data Science.
+
+Se alimenta en **streaming**: `graph-loader` consume `transactions.enriched` y aplica un upsert idempotente por lotes (at-least-once sin duplicados ni agregados inflados, ~1.000 ev/s). El job `neo4j-seed` carga los datos de referencia (cuentas y geografía del directorio) y, opcionalmente, recortes en batch para desarrollo offline (`GRAPH_SAMPLES`).
+
+Modelo, decisiones, proceso de carga y consultas por tipología: [services/graph/README.md](services/graph/README.md).
 
 ## Dataset
 

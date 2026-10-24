@@ -14,11 +14,11 @@
   "files": {
     "transactions.csv": {
       "rows": 10222,
-      "bytes": 1246657
+      "bytes": 1701042
     },
     "enrichment.csv": {
       "rows": 10222,
-      "bytes": 1647958
+      "bytes": 1883381
     },
     "labels.csv": {
       "rows": 10222,
