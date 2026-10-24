@@ -11,20 +11,25 @@ flowchart LR
     SE[(samples/*/enrichment.csv)] -->|mongo-seed| M
     E -->|encontrado| T2[[transactions.enriched]]
     E -->|no encontrado / inválido| DLQ[[transactions.enriched.dlq]]
-    T2 -.->|futuro| D[detector]
+    SE -->|neo4j-seed: cuentas y geografía| G[(Neo4j<br/>grafo de cuentas y transacciones)]
+    T2 -->|graph-loader| G
+    G -.-> D[detector]
+    T2 -.->|futuro| D
     D -.-> A[[alerts]]
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
     MUI[Mongo Express :8081] --- M
+    NB[Neo4j Browser :7474] --- G
 ```
 
 ## Estructura
 
 ```text
-docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, injector
+docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, injector
 .env.example              # parámetros de los servicios
 infra/kafka/topics.txt    # topics declarados (uno por línea)
 services/injector/        # publica las transacciones en transactions.raw
 services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
+services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
 samples/                  # recortes ligeros del dataset (ver source/README.md §9)
 source/                   # preparación y europeización del dataset completo (no versionado salvo scripts y reference/)
 ```
@@ -32,14 +37,15 @@ source/                   # preparación y europeización del dataset completo (
 ## Arranque
 
 ```bash
-docker compose up -d                          # kafka + topics + kafka-ui + mongo + mongo-ui + mongo-seed + enricher
+docker compose up -d                          # kafka + topics + kafka-ui + mongo + mongo-ui + mongo-seed + enricher + neo4j + neo4j-seed + graph-loader
 docker compose --profile inject up injector   # lanza el inyector con la config de .env
 ```
 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
 - Mongo Express: <http://localhost:8081> (base `aml`, colección `enrichment`).
-- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`.
-- Datos persistidos en los volúmenes `kafka-data` y `mongo-data`; `docker compose down -v` los borra.
+- Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
+- Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
+- Datos persistidos en los volúmenes `kafka-data`, `mongo-data` y `neo4j-data`; `docker compose down -v` los borra.
 
 ## Topics
 
@@ -194,6 +200,14 @@ At-least-once: lee lotes (`BATCH_SIZE`, por defecto 500), hace una sola consulta
 | `BATCH_SIZE` | `500` | Mensajes por lote (una consulta a Mongo por lote) |
 | `MONGO_URI` / `MONGO_DB` / `MONGO_COLLECTION` | `mongodb://mongo:27017` / `aml` / `enrichment` | Almacén de referencia |
 | `ENRICHMENT_GLOB` (solo seed) | `/data/samples/*/enrichment.csv` | Ficheros a cargar |
+
+## Grafo (Neo4j)
+
+Base sobre la que trabajará el detector de tipologías. Modelo híbrido: `(:Account)-[:SENT]->(:Transaction)-[:TO]->(:Account)` con todos los atributos de la transacción y el enriquecimiento, más la arista agregada `(:Account)-[:TRANSFERRED_TO {count, total_amount, first_at, last_at}]->(:Account)` para caminos y ciclos; geografía en `(:Account)-[:LOCATED_IN]->(:City)-[:IN_COUNTRY]->(:Country)`. Neo4j 5.26 con APOC y Graph Data Science.
+
+Se alimenta en **streaming**: `graph-loader` consume `transactions.enriched` y aplica un upsert idempotente por lotes (at-least-once sin duplicados ni agregados inflados, ~1.000 ev/s). El job `neo4j-seed` carga los datos de referencia (cuentas y geografía del directorio) y, opcionalmente, recortes en batch para desarrollo offline (`GRAPH_SAMPLES`).
+
+Modelo, decisiones, proceso de carga y consultas por tipología: [services/graph/README.md](services/graph/README.md).
 
 ## Dataset
 
