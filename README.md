@@ -29,6 +29,7 @@ docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Exp
 infra/kafka/topics.txt    # topics declarados (uno por línea)
 services/injector/        # publica las transacciones en transactions.raw
 services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
+services/gui/             # interfaz gráfica (Streamlit): detecciones, cuentas y red de transferencias
 services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
 samples/                  # recortes ligeros del dataset (ver source/README.md §9)
 source/                   # preparación y europeización del dataset completo (no versionado salvo scripts y reference/)
@@ -44,6 +45,7 @@ docker compose --profile inject up injector   # lanza el inyector con la config 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
 - Mongo Express: <http://localhost:8081> (base `aml`, colección `enrichment`).
 - Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
+- Interfaz gráfica: <http://localhost:8501> (ver [services/gui/README.md](services/gui/README.md)).
 - Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
 - Datos persistidos en los volúmenes `kafka-data`, `mongo-data` y `neo4j-data`; `docker compose down -v` los borra.
 
