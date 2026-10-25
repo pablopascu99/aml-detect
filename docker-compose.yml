@@ -256,6 +256,33 @@ services:
     networks:
       - aml-net
 
+  # Interfaz gráfica (Streamlit): detecciones desde Kafka, contexto desde Neo4j
+  gui:
+    build: ./services/gui
+    image: aml-detect/gui:local
+    container_name: aml-gui
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      neo4j:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    environment:
+      GUI_DEMO: ${GUI_DEMO:-false}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      DETECTIONS_TOPIC: ${DETECTIONS_TOPIC:-detections.raw}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-aml-detect}
+      SAMPLES_DIR: /data/samples
+      GUI_DEMO_SAMPLE: ${GUI_DEMO_SAMPLE:-laundering_cases}
+    volumes:
+      - ./samples:/data/samples:ro
+    restart: unless-stopped
+    networks:
+      - aml-net
+
 volumes:
   kafka-data:
   mongo-data:
