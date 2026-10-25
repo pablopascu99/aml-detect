@@ -1,17 +1,17 @@
 # detector
 
-Microservicio de detección de patrones AML. Consume transacciones del topic
-`transactions.raw`, evalúa un conjunto de reglas configurables y publica los
-eventos de detección en `detections.raw`.
+Microservicio de detección de patrones AML. Consume transacciones ya
+enriquecidas del topic `transactions.enriched`, evalúa un conjunto de reglas
+configurables y publica los eventos de detección en `detections.raw`.
 
 ```mermaid
 flowchart LR
-    T[[transactions.raw]] --> D[detector]
+    T[[transactions.enriched]] --> D[detector]
     D --> R1[structuring]
     D --> R2[layering]
     D --> R3[integration]
     R1 & R2 & R3 --> E[[detections.raw]]
-    E -.->|futuro| A[alert-engine]
+    E --> G[gui]
 ```
 
 ## Diseño
@@ -27,6 +27,13 @@ consumir el mismo flujo tantas veces como reglas existan, multiplicando el
 tráfico de red sin aportar aislamiento real: las tres reglas comparten el mismo
 ciclo de vida y se despliegan conjuntamente.
 
+El detector se sitúa aguas abajo del enricher y no del inyector. La razón es
+que varias de las señales que necesita no viajan en la transacción original
+sino que las añade el enriquecimiento: la naturaleza del destino, el país de la
+contrapartida o los indicadores de riesgo del cliente. Consumir el flujo en
+bruto obligaría a replicar en este servicio las consultas que el enricher ya
+resuelve.
+
 ## Reglas
 
 ### Integration
@@ -39,19 +46,33 @@ de apariencia ordinaria.
 
 | Señal | Casos de integración | Transacciones normales |
 |---|---|---|
-| Destino cuenta de comercio (`M*`) | 100 % (58 de 58) | 27 % |
+| Destino identificado como comercio | 100 % (58 de 58) | 27 % |
 | Importe mínimo | 8 896 € | máximo observado 14 703 € |
-| Importe mediano | 42 798 € | p99 = 4 670 € |
+| Importe mediano | 42 798 € | p99 = 4 712 € |
 | Primer cuartil | 26 593 € | — |
 
 Ninguna de las dos señales resulta suficiente por separado: una cuarta parte de
 las operaciones legítimas se dirige también a comercios, y existen operaciones
 normales de importe elevado. Es la conjunción de ambas la que discrimina.
 
+**Identificación del destino como comercio.** El carácter comercial de la
+contrapartida procede del enriquecimiento, no del identificador de cuenta. El
+enricher adjunta un objeto `merchant` —con identificador, categoría y nivel de
+riesgo— cuando el destino figura dado de alta como comercio, y `null` cuando no.
+La regla comprueba la presencia de ese objeto.
+
+> **Nota de versión.** La primera implementación (`integration.v1`) deducía el
+> carácter comercial del prefijo `M` en el identificador de cuenta, convención
+> heredada del dataset original. Tras la europeización, las cuentas se
+> representan como IBAN y esa convención desaparece. La comprobación se
+> trasladó al enriquecimiento (`integration.v2`), que es la fuente correcta:
+> el identificador de una cuenta no debería codificar su naturaleza. Las
+> métricas de la regla no varían.
+
 **Condición de disparo:**
 
 ```
-SI destino es cuenta de comercio
+SI el enriquecimiento identifica el destino como comercio
    Y importe > UMBRAL_IMPORTE
 ENTONCES emitir detección(INTEGRATION, severidad=ALTA)
 ```
@@ -74,7 +95,7 @@ regulador sobre el que AMLNet calibra su generador) fija el suyo en 10 000 AUD,
 y el Reglamento (UE) 2024/1624 establece el límite europeo al uso de efectivo en
 10 000 €. Anclar el parámetro a esa referencia proporciona un criterio estable.
 
-Se acepta en consecuencia un coste de dos falsos positivos sobre 48 453
+Se acepta en consecuencia un coste de dos falsos positivos sobre 47 282
 transacciones evaluadas (0,004 %), proporción que la fase posterior de
 correlación de alertas absorbe sin impacto apreciable sobre la carga de trabajo
 del analista.
@@ -83,7 +104,6 @@ del analista.
 |---|---|---|
 | `INTEGRATION_ENABLED` | `true` | Activa o desactiva la regla |
 | `INTEGRATION_AMOUNT_THRESHOLD` | `10000` | Umbral de importe en euros |
-| `MERCHANT_PREFIX` | `M` | Prefijo que identifica cuentas de comercio |
 
 A diferencia de las otras dos tipologías, esta regla no requiere mantener
 estado: se resuelve con la transacción en curso. Es, por tanto, la de menor
@@ -108,9 +128,9 @@ Pendiente de implementación. Requiere representación de grafo.
 | Variable | Defecto | Descripción |
 |---|---|---|
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Broker |
-| `KAFKA_INPUT_TOPIC` | `transactions.raw` | Topic de entrada |
-| `KAFKA_OUTPUT_TOPIC` | `detections.raw` | Topic de salida |
-| `CONSUMER_GROUP` | `aml-detector` | Grupo de consumo |
+| `INPUT_TOPIC` | `transactions.enriched` | Topic de entrada |
+| `OUTPUT_TOPIC` | `detections.raw` | Topic de salida |
+| `CONSUMER_GROUP` | `detector` | Grupo de consumo |
 | `LOG_EVERY` | `1000` | Frecuencia de registro de progreso |
 
 ## Evento de salida (`schema: detection.v1`)
@@ -120,13 +140,15 @@ Pendiente de implementación. Requiere representación de grafo.
   "detection_id": "det_7f3a9c21",
   "typology": "integration",
   "severity": "high",
-  "account": "C7603",
-  "detected_at": "2026-10-17T14:00:00+00:00",
-  "rule": "integration.v1",
+  "account": "ES7409296330987092650311",
+  "detected_at": "2026-10-25T14:00:00+00:00",
+  "rule": "integration.v2",
   "evidence": {
-    "transaction_id": "tx_0000001199",
-    "amount": 17571.11,
-    "nameDest": "M47",
+    "transaction_id": "tx_0000007846",
+    "amount": 10681.33,
+    "nameDest": "AT536678856744393248",
+    "merchant_category": "Property Investment",
+    "merchant_risk_level": "medium",
     "threshold": 10000
   }
 }
@@ -134,11 +156,12 @@ Pendiente de implementación. Requiere representación de grafo.
 
 El campo `evidence` recoge los datos que motivaron la detección, de modo que el
 analista de cumplimiento pueda justificar la decisión sin consultar el flujo
-original.
+original. Desde la versión `v2` incluye la categoría y el nivel de riesgo del
+comercio, que permiten priorizar la revisión sin consultas adicionales.
 
 El evento se publica con clave `account`, de forma que todas las detecciones de
 una misma cuenta queden en la misma partición y lleguen ordenadas al motor de
-alertas.
+alertas y a la interfaz.
 
 ## Validación
 
@@ -153,17 +176,17 @@ entra en el flujo de procesamiento y se emplea únicamente para evaluación.
 | Exhaustividad | 0,9828 |
 | F1 | 0,9744 |
 
-Matriz de confusión sobre 48 453 transacciones: 57 verdaderos positivos, 2
+Matriz de confusión sobre 47 282 transacciones: 57 verdaderos positivos, 2
 falsos positivos, 1 falso negativo.
 
 **Sensibilidad al umbral**
 
 | Umbral | Alertas | Precisión | Exhaustividad | F1 |
 |---|---|---|---|---|
-| 5 000 € | 374 | 0,1551 | 1,0000 | 0,2685 |
-| 8 000 € | 77 | 0,7532 | 1,0000 | 0,8593 |
+| 5 000 € | 385 | 0,1506 | 1,0000 | 0,2619 |
+| 8 000 € | 75 | 0,7733 | 1,0000 | 0,8722 |
 | **10 000 €** | **59** | **0,9661** | **0,9828** | **0,9744** |
-| 12 000 € | 53 | 1,0000 | 0,9138 | 0,9550 |
+| 12 000 € | 54 | 0,9815 | 0,9138 | 0,9464 |
 | 15 000 € | 52 | 1,0000 | 0,8966 | 0,9455 |
 | 20 000 € | 46 | 1,0000 | 0,7931 | 0,8846 |
 | 25 000 € | 44 | 1,0000 | 0,7586 | 0,8627 |
@@ -183,7 +206,8 @@ justificarse.
 |---|---|---|---|---|---|---|---|---|
 | `smoke_day` | 10 222 | 0 | 1 | 0 | 1 | 0 | 0,0000 | n/a |
 | `dev_week` | 42 045 | 7 | 7 | 7 | 0 | 0 | 1,0000 | 1,0000 |
-| `laundering_cases` | 48 453 | 58 | 59 | 57 | 2 | 1 | 0,9661 | 0,9828 |
+| `realtime_week` | 42 019 | 6 | 6 | 6 | 0 | 0 | 1,0000 | 1,0000 |
+| `laundering_cases` | 47 282 | 58 | 59 | 57 | 2 | 1 | 0,9661 | 0,9828 |
 
 La muestra `smoke_day` no contiene ningún caso de integración, por lo que la
 exhaustividad no está definida. La única detección que produce corresponde a una

@@ -15,11 +15,11 @@
   "files": {
     "transactions.csv": {
       "rows": 42045,
-      "bytes": 5130374
+      "bytes": 7002323
     },
     "enrichment.csv": {
       "rows": 42045,
-      "bytes": 6778742
+      "bytes": 7750976
     },
     "labels.csv": {
       "rows": 42045,
@@ -27,7 +27,7 @@
     },
     "typology_details.csv": {
       "rows": 82,
-      "bytes": 37501
+      "bytes": 37497
     }
   }
 }

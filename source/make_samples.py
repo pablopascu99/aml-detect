@@ -1,4 +1,5 @@
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -8,6 +9,15 @@ BASE = Path(__file__).resolve().parent
 SAMPLES_DIR = BASE.parent / "samples"
 SEED = 42
 NORMAL_ACCOUNTS_IN_CASES = 150
+REALTIME_SHIFT_YEARS = 1
+REALTIME_WINDOW_DAYS = 7
+
+
+def realtime_window():
+    # Same calendar mapping the injector uses in REPLAY_MODE=realtime (today - N years)
+    today = date.today()
+    start = today.replace(year=today.year - REALTIME_SHIFT_YEARS)
+    return pd.Timestamp(start), pd.Timestamp(start + timedelta(days=REALTIME_WINDOW_DAYS))
 
 
 def time_window(start, end):
@@ -40,6 +50,14 @@ SAMPLES = {
         ),
         "select": laundering_cases,
     },
+    "realtime_week": {
+        "description": (
+            f"Ventana rodante de {REALTIME_WINDOW_DAYS} dias que empieza hoy menos {REALTIME_SHIFT_YEARS} ano "
+            f"({realtime_window()[0].date()} a {realtime_window()[1].date()}). "
+            "Para REPLAY_MODE=realtime; regenerar cada semana."
+        ),
+        "select": time_window(*realtime_window()),
+    },
 }
 
 
@@ -54,6 +72,9 @@ def load_layers():
 def write_sample(name, spec, transactions, enrichment, labels, details):
     joined = transactions.merge(labels[["transaction_id", "isMoneyLaundering", "laundering_typology"]], on="transaction_id")
     selected = spec["select"](joined).sort_values(["timestamp", "transaction_id"])
+    if selected.empty:
+        print(f"{name}: sin filas para el criterio, se omite")
+        return None
     order = selected["transaction_id"].reset_index(drop=True)
 
     def subset(frame):
@@ -91,6 +112,8 @@ def main():
     layers = load_layers()
     summary = [write_sample(name, spec, *layers) for name, spec in SAMPLES.items()]
     for manifest in summary:
+        if manifest is None:
+            continue
         total_mb = sum(info["bytes"] for info in manifest["files"].values()) / 1024 / 1024
         print(f"{manifest['name']}: {manifest['rows']} rows, {manifest['laundering_rows']} laundering, {total_mb:.1f} MB")
 
