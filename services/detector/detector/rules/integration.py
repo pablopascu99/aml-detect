@@ -8,40 +8,57 @@ El caracter de comercio del destino no se deduce del identificador de cuenta
 (desde la europeizacion del dataset las cuentas son IBAN y no lo revelan), sino
 del enriquecimiento: el enricher adjunta una ficha `merchant` cuando la
 contrapartida esta dada de alta como comercio, y `null` en caso contrario.
+
+Esta regla no mantiene estado: se resuelve con la transaccion en curso.
 """
 
 NOMBRE = "integration"
 VERSION = "integration.v2"
 
 
-def evaluar(evento, settings):
-    """Devuelve la deteccion si el evento cumple la regla, o None si no."""
-    if not settings.integration_enabled:
-        return None
+class Regla:
+    nombre = NOMBRE
+    version = VERSION
 
-    enriquecimiento = evento.get("enrichment") or {}
-    comercio = enriquecimiento.get("merchant")
-    if not comercio:
-        return None
+    def __init__(self, settings):
+        self.settings = settings
 
-    try:
-        importe = float(evento.get("amount"))
-    except (TypeError, ValueError):
-        return None
+    def evaluar(self, evento):
+        """Devuelve la deteccion si el evento cumple la regla, o None si no."""
+        if not self.settings.integration_enabled:
+            return None
 
-    if importe <= settings.integration_amount_threshold:
-        return None
+        enriquecimiento = evento.get("enrichment") or {}
+        comercio = enriquecimiento.get("merchant")
+        if not comercio:
+            return None
 
-    return {
-        "typology": NOMBRE,
-        "severity": "high",
-        "rule": VERSION,
-        "evidence": {
-            "transaction_id": evento.get("transaction_id"),
-            "amount": importe,
-            "nameDest": evento.get("nameDest"),
-            "merchant_category": comercio.get("category"),
-            "merchant_risk_level": comercio.get("risk_level"),
-            "threshold": settings.integration_amount_threshold,
-        },
-    }
+        try:
+            importe = float(evento.get("amount"))
+        except (TypeError, ValueError):
+            return None
+
+        if importe <= self.settings.integration_amount_threshold:
+            return None
+
+        return {
+            "typology": NOMBRE,
+            "severity": "high",
+            "rule": VERSION,
+            "evidence": {
+                "transaction_id": evento.get("transaction_id"),
+                "amount": importe,
+                "nameDest": evento.get("nameDest"),
+                "merchant_category": comercio.get("category"),
+                "merchant_risk_level": comercio.get("risk_level"),
+                "threshold": self.settings.integration_amount_threshold,
+            },
+        }
+
+    def resumen(self, evidencia):
+        """Linea de registro especifica de esta regla."""
+        return "importe=%.2f destino=%s" % (evidencia["amount"], evidencia["nameDest"])
+
+    def purgar(self):
+        """Sin estado que purgar."""
+        return 0

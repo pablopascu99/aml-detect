@@ -20,8 +20,17 @@ class Settings:
     client_id: str
     log_every: int
     poll_timeout: float
+    # --- Regla de integracion ---
     integration_enabled: bool
     integration_amount_threshold: float
+    # --- Regla de fraccionamiento ---
+    structuring_enabled: bool
+    structuring_transfer_type: str
+    structuring_threshold: float
+    structuring_min_transfers: int
+    structuring_min_total: float
+    structuring_window_hours: float
+    structuring_cooldown_hours: float
 
     @classmethod
     def from_env(cls):
@@ -29,15 +38,32 @@ class Settings:
             bootstrap_servers=_env("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
             input_topic=_env("INPUT_TOPIC", "transactions.enriched"),
             output_topic=_env("OUTPUT_TOPIC", "detections.raw"),
-            consumer_group=_env("CONSUMER_GROUP", "aml-detector"),
+            consumer_group=_env("CONSUMER_GROUP", "detector"),
             client_id=_env("CLIENT_ID", "aml-detector"),
             log_every=int(_env("LOG_EVERY", 1000)),
             poll_timeout=float(_env("POLL_TIMEOUT", 1.0)),
             integration_enabled=_bool(_env("INTEGRATION_ENABLED", "true")),
             integration_amount_threshold=float(_env("INTEGRATION_AMOUNT_THRESHOLD", 10000)),
+            structuring_enabled=_bool(_env("STRUCTURING_ENABLED", "true")),
+            structuring_transfer_type=_env("STRUCTURING_TRANSFER_TYPE", "SEPA_CT"),
+            structuring_threshold=float(_env("STRUCTURING_THRESHOLD", 10000)),
+            structuring_min_transfers=int(_env("STRUCTURING_MIN_TRANSFERS", 2)),
+            structuring_min_total=float(_env("STRUCTURING_MIN_TOTAL", 10000)),
+            structuring_window_hours=float(_env("STRUCTURING_WINDOW_HOURS", 48)),
+            structuring_cooldown_hours=float(_env("STRUCTURING_COOLDOWN_HOURS", 168)),
         )
         if settings.integration_amount_threshold <= 0:
             raise ValueError("INTEGRATION_AMOUNT_THRESHOLD must be > 0")
+        if settings.structuring_threshold <= 0:
+            raise ValueError("STRUCTURING_THRESHOLD must be > 0")
+        if settings.structuring_min_transfers < 2:
+            raise ValueError("STRUCTURING_MIN_TRANSFERS must be >= 2")
+        if settings.structuring_min_total <= 0:
+            raise ValueError("STRUCTURING_MIN_TOTAL must be > 0")
+        if settings.structuring_window_hours <= 0:
+            raise ValueError("STRUCTURING_WINDOW_HOURS must be > 0")
+        if settings.structuring_cooldown_hours < 0:
+            raise ValueError("STRUCTURING_COOLDOWN_HOURS must be >= 0")
         if settings.log_every <= 0:
             raise ValueError("LOG_EVERY must be > 0")
         return settings

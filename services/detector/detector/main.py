@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 from .config import Settings
-from .rules import REGLAS
+from .rules import crear_reglas
 
 
 log = logging.getLogger("detector")
@@ -40,6 +40,7 @@ class Detector:
             "compression.type": "lz4",
             "linger.ms": 20,
         })
+        self.reglas = crear_reglas(settings)
         self.procesados = 0
         self.detecciones = 0
         self.fallidos = 0
@@ -74,8 +75,8 @@ class Detector:
         cuenta = str(evento.get("nameOrig") or "")
         ahora = datetime.now(timezone.utc).isoformat()
 
-        for regla in REGLAS:
-            resultado = regla.evaluar(evento, self.settings)
+        for regla in self.reglas:
+            resultado = regla.evaluar(evento)
             if resultado is None:
                 continue
             deteccion = {
@@ -87,10 +88,15 @@ class Detector:
             self._publicar(cuenta, deteccion)
             self.detecciones += 1
             log.info(
-                "DETECCION %s cuenta=%s importe=%.2f destino=%s",
-                resultado["typology"], cuenta,
-                resultado["evidence"]["amount"], resultado["evidence"]["nameDest"],
+                "DETECCION %s cuenta=%s %s",
+                resultado["typology"], cuenta, regla.resumen(resultado["evidence"]),
             )
+
+    def _purgar_estado(self):
+        """Libera periodicamente el estado que ya no puede producir detecciones."""
+        liberadas = sum(regla.purgar() for regla in self.reglas)
+        if liberadas:
+            log.debug("Estado purgado: %d entradas liberadas", liberadas)
 
     def run(self):
         settings = self.settings
@@ -98,7 +104,7 @@ class Detector:
         log.info(
             "Consumiendo %s -> %s (grupo=%s, reglas=%d)",
             settings.input_topic, settings.output_topic,
-            settings.consumer_group, len(REGLAS),
+            settings.consumer_group, len(self.reglas),
         )
         inicio = time.monotonic()
 
@@ -127,6 +133,7 @@ class Detector:
             self.consumer.commit(mensaje, asynchronous=False)
 
             if self.procesados % settings.log_every == 0:
+                self._purgar_estado()
                 transcurrido = time.monotonic() - inicio
                 log.info(
                     "procesados=%d detecciones=%d fallidos=%d rate=%.1f ev/s",
