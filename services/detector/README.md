@@ -1,0 +1,409 @@
+# detector
+
+Microservicio de detección de patrones AML. Consume transacciones ya
+enriquecidas del topic `transactions.enriched`, evalúa un conjunto de reglas
+configurables y publica los eventos de detección en `detections.raw`.
+
+```mermaid
+flowchart LR
+    T[[transactions.enriched]] --> D[detector]
+    D --> R1[integration]
+    D --> R2[structuring]
+    R1 & R2 --> E[[detections.raw]]
+    E --> G[gui]
+```
+
+## Diseño
+
+Cada tipología se implementa como una regla independiente dentro del mismo
+servicio. Todas reciben la misma transacción y deciden por separado si emiten
+una detección, de modo que una operación puede activar una, varias o ninguna.
+Añadir una tipología nueva consiste en escribir un módulo en `rules/` y
+registrarlo, sin modificar el resto.
+
+La alternativa, un servicio por tipología, se descartó porque obligaría a
+consumir el mismo flujo tantas veces como reglas existan, multiplicando el
+tráfico de red sin aportar aislamiento real: las reglas comparten el mismo ciclo
+de vida y se despliegan conjuntamente.
+
+El detector se sitúa aguas abajo del enricher y no del inyector. La razón es que
+varias de las señales que necesita no viajan en la transacción original sino que
+las añade el enriquecimiento: la naturaleza de la cuenta de destino, su país o
+los indicadores de riesgo del cliente. Consumir el flujo en bruto obligaría a
+replicar en este servicio las consultas que el enricher ya resuelve.
+
+Las reglas se dividen en dos familias según necesiten o no recordar operaciones
+anteriores. Las que se resuelven con la transacción en curso no guardan nada
+entre eventos; las que evalúan un patrón distribuido en el tiempo mantienen
+estado por cuenta, con las implicaciones de memoria y de reinicio que se
+describen en cada caso.
+
+## Configuración del servicio
+
+| Variable | Defecto | Descripción |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Broker de Kafka |
+| `INPUT_TOPIC` | `transactions.enriched` | Topic de entrada |
+| `OUTPUT_TOPIC` | `detections.raw` | Topic de salida |
+| `CONSUMER_GROUP` | `detector` | Grupo de consumo |
+| `LOG_EVERY` | `1000` | Frecuencia de registro de progreso |
+
+Los parámetros propios de cada regla se documentan en su apartado
+correspondiente.
+
+## Evento de salida (`schema: detection.v1`)
+
+```json
+{
+  "detection_id": "det_7f3a9c21",
+  "typology": "integration",
+  "severity": "high",
+  "account": "ES7409296330987092650311",
+  "detected_at": "2026-10-25T14:00:00+00:00",
+  "rule": "integration.v2",
+  "evidence": {
+    "transaction_id": "tx_0000007846",
+    "amount": 10681.33,
+    "nameDest": "AT536678856744393248",
+    "merchant_category": "Property Investment",
+    "merchant_risk_level": "medium",
+    "threshold": 10000
+  }
+}
+```
+
+El campo `evidence` recoge los datos que motivaron la detección, de modo que el
+analista de cumplimiento pueda justificar la decisión sin consultar el flujo
+original. Su contenido es específico de cada regla por diseño: la de integración
+aporta la ficha del comercio, la de fraccionamiento el recuento y la suma de la
+ventana. La versión del esquema permanece en `v1` mientras el sobre del evento
+no varíe; la versión de la lógica aplicada viaja en el campo `rule`.
+
+El campo `severity` tampoco es fijo: cada regla emite con la gravedad que
+corresponde a su fiabilidad, según se indica en su apartado.
+
+El evento se publica con clave `account`, de forma que todas las detecciones de
+una misma cuenta queden en la misma partición y lleguen ordenadas al motor de
+alertas y a la interfaz.
+
+## Evaluación
+
+Las métricas de todas las reglas se calculan contra
+`samples/laundering_cases/labels.csv`, una capa que no entra en el flujo de
+procesamiento y se emplea únicamente para medir.
+
+Dado el desbalanceo del conjunto, la exactitud global carece de valor
+informativo: un clasificador que no emitiera ninguna alerta acertaría en más del
+99,8 % de los casos sin detectar nada. Se emplean por tanto la precisión, que
+indica cuántas de las alertas emitidas eran correctas; la exhaustividad, que
+indica cuántos de los casos existentes se han encontrado; y su media armónica,
+que permite comparar configuraciones.
+
+**Sobre la representatividad.** La muestra `laundering_cases` se construyó
+concentrando deliberadamente los casos de blanqueo, por lo que la proporción de
+operaciones ilícitas que contiene supera con amplitud la del conjunto completo.
+Las métricas obtenidas no son directamente trasladables a un flujo con la tasa
+base real, donde la precisión descendería al aumentar la proporción de
+operaciones legítimas expuestas a cada regla.
+
+## Reglas
+
+### Integration
+
+La integración es la fase final del blanqueo: los fondos, ya desvinculados de su
+origen, se reincorporan a la economía legal mediante adquisiciones o inversiones
+de apariencia ordinaria.
+
+Esta regla no requiere mantener estado: se resuelve con la transacción en curso.
+Es, por tanto, la de menor coste computacional y la primera que se implementó.
+
+**Señales discriminantes observadas en `samples/laundering_cases`:**
+
+| Señal | Casos de integración | Transacciones normales |
+|---|---|---|
+| Destino identificado como comercio | 100 % (58 de 58) | 27 % |
+| Importe mínimo | 8 896 € | máximo observado 14 703 € |
+| Importe mediano | 42 798 € | p99 = 4 712 € |
+| Primer cuartil | 26 593 € | — |
+
+Ninguna de las dos señales resulta suficiente por separado: una cuarta parte de
+las operaciones legítimas se dirige también a comercios, y existen operaciones
+normales de importe elevado. Es la conjunción de ambas la que discrimina.
+
+**Identificación del destino como comercio.** El carácter comercial de la cuenta
+de destino procede del enriquecimiento, no del identificador de cuenta. El
+enricher adjunta un objeto `merchant`, con identificador, categoría y nivel de
+riesgo, cuando el destino figura dado de alta como comercio, y `null` cuando no.
+La regla comprueba la presencia de ese objeto.
+
+> **Nota de versión.** La primera implementación (`integration.v1`) deducía el
+> carácter comercial del prefijo `M` en el identificador de cuenta, convención
+> heredada del dataset original. Tras la europeización, las cuentas se
+> representan como IBAN y esa convención desaparece. La comprobación se trasladó
+> al enriquecimiento (`integration.v2`), que es la fuente correcta: el
+> identificador de una cuenta no debería codificar su naturaleza. Las métricas de
+> la regla no varían.
+
+**Condición de disparo:**
+
+```
+SI el enriquecimiento identifica el destino como comercio
+   Y importe > UMBRAL_IMPORTE
+ENTONCES emitir detección(INTEGRATION, severidad=ALTA)
+```
+
+**Elección del umbral.** Se adopta un valor de 10 000 €, por dos razones de
+distinta naturaleza que convergen en la misma cifra.
+
+La primera es empírica. El análisis de sensibilidad documentado en
+`notebooks/validacion_integration.ipynb` evalúa la regla sobre ocho valores de
+corte y sitúa en 10 000 € el máximo de F1 (0,9744), con una exhaustividad de
+0,9828 que identifica 57 de las 58 integraciones presentes en el conjunto.
+
+La segunda, de mayor peso metodológico, es que el valor **no se deriva de los
+datos sino de la norma**. Seleccionar el umbral que mejor puntúa sobre una
+muestra concreta constituiría un ajuste al conjunto de evaluación, sin garantía
+de generalización: el valor óptimo empírico cambiaría con cualquier otra muestra
+y la elección carecería de fundamento externo. Los umbrales de declaración
+obligatoria son, en cambio, cifras establecidas por la normativa. AUSTRAC, el
+regulador sobre cuyo marco calibra su generador el conjunto empleado, fija el
+suyo en 10 000 AUD, y el Reglamento (UE) 2024/1624 establece el límite europeo al
+uso de efectivo en 10 000 €. Anclar el parámetro a esa referencia proporciona un
+criterio estable.
+
+| Parámetro | Defecto | Descripción |
+|---|---|---|
+| `INTEGRATION_ENABLED` | `true` | Activa o desactiva la regla |
+| `INTEGRATION_AMOUNT_THRESHOLD` | `10000` | Umbral de importe en euros |
+
+**Limitación conocida.** La regla detecta el momento de la integración, no la
+procedencia ilícita de los fondos. Una compra legítima de importe elevado a un
+comercio producirá una detección. Esto es esperable en un sistema de vigilancia
+transaccional y se mitiga en la fase de correlación de alertas, donde la
+detección se cruza con el historial de la cuenta.
+
+#### Validación
+
+**Resultados con el umbral adoptado (10 000 €)**
+
+| Métrica | Valor |
+|---|---|
+| Precisión | 0,9661 |
+| Exhaustividad | 0,9828 |
+| F1 | 0,9744 |
+
+Matriz de confusión sobre 47 282 transacciones: 57 verdaderos positivos, 2
+falsos positivos y 1 falso negativo. Los dos falsos positivos representan el
+0,004 % de las transacciones evaluadas, proporción que la fase posterior de
+correlación de alertas absorbe sin impacto apreciable sobre la carga de trabajo
+del analista.
+
+**Sensibilidad al umbral**
+
+| Umbral | Alertas | Precisión | Exhaustividad | F1 |
+|---|---|---|---|---|
+| 5 000 € | 385 | 0,1506 | 1,0000 | 0,2619 |
+| 8 000 € | 75 | 0,7733 | 1,0000 | 0,8722 |
+| **10 000 €** | **59** | **0,9661** | **0,9828** | **0,9744** |
+| 12 000 € | 54 | 0,9815 | 0,9138 | 0,9464 |
+| 15 000 € | 52 | 1,0000 | 0,8966 | 0,9455 |
+| 20 000 € | 46 | 1,0000 | 0,7931 | 0,8846 |
+| 25 000 € | 44 | 1,0000 | 0,7586 | 0,8627 |
+| 30 000 € | 40 | 1,0000 | 0,6897 | 0,8163 |
+
+El comportamiento es asimétrico: por debajo de 10 000 € la precisión se degrada
+con rapidez, mientras que por encima la exhaustividad desciende de forma
+gradual.
+
+**Valores de referencia por muestra**
+
+Resultados esperados con el umbral adoptado. Sirven como comprobación de
+regresión: cualquier modificación de la regla que altere estas cifras debe
+justificarse.
+
+| Muestra | Transacciones | Integraciones reales | Alertas | VP | FP | FN | Precisión | Exhaustividad |
+|---|---|---|---|---|---|---|---|---|
+| `smoke_day` | 10 222 | 0 | 1 | 0 | 1 | 0 | 0,0000 | n/a |
+| `dev_week` | 42 045 | 7 | 7 | 7 | 0 | 0 | 1,0000 | 1,0000 |
+| `laundering_cases` | 47 282 | 58 | 59 | 57 | 2 | 1 | 0,9661 | 0,9828 |
+
+La muestra `smoke_day` no contiene ningún caso de integración, por lo que la
+exhaustividad no está definida. La única detección que produce corresponde a una
+operación legítima de importe elevado dirigida a un comercio: es la
+materialización de la limitación descrita más arriba, y supone un falso positivo
+sobre 10 222 transacciones (0,01 %).
+
+El procedimiento completo de medición está documentado en
+`notebooks/validacion_integration.ipynb`.
+
+
+### Structuring
+
+El fraccionamiento consiste en dividir una cantidad que habría sido obligada a
+declarar, en varias transferencias menores, cada una por debajo del umbral, de
+modo que ninguna active la obligación por sí sola. El patrón no reside en la
+transacción sino en el conjunto, por lo que esta regla es la primera del sistema
+que necesita mantener estado.
+
+**Señales discriminantes observadas en `samples/laundering_cases`:**
+
+| Señal | Fraccionamiento | Operaciones legítimas |
+|---|---|---|
+| Tipo de operación | 100 % `SEPA_CT` | 25 % |
+| Importe máximo entre transferencias SEPA | 23 770 € | 9 295 € |
+| Transferencias por cuenta (mediana) | 2 | — |
+| Duración del caso (mediana / p75) | 26 h / 53 h | — |
+
+El tipo de operación reduce el universo de búsqueda a menos de una cuarta parte
+antes de evaluar nada más. Entre las transferencias SEPA legítimas no se observa
+ninguna por encima de 9 295 €, de modo que separar lo sospechoso de lo legítimo
+resulta asequible. La dificultad está en otro sitio, como se detalla en la
+validación.
+
+**Condición de disparo:**
+
+```
+SI la operación es una transferencia SEPA
+   Y su importe < UMBRAL_IMPORTE
+   Y en la ventana de las últimas VENTANA_HORAS, desde la misma cuenta de origen,
+     se han observado MINIMO_TRANSFERENCIAS o más transferencias con esa condición
+     cuya suma acumulada >= MINIMO_ACUMULADO
+ENTONCES emitir detección(STRUCTURING, severidad=MEDIA) sobre la cuenta de origen
+```
+
+Cada condición traduce un elemento de la definición: la primera acota el
+instrumento, la segunda recoge el rasgo esencial, que cada pieza quede por debajo
+del límite, y la tercera comprueba que la suma sí lo habría superado, es decir,
+que existía una obligación de declarar que el fraccionamiento evita.
+
+**Unidad de alerta: la cuenta, no la transacción.** Es la diferencia de fondo
+respecto a la regla de integración y conviene explicarla, porque condiciona tanto
+las métricas como la experiencia del analista.
+
+La integración evalúa una propiedad *de la transacción*: este pago va a un
+comercio y supera el umbral. El fraccionamiento evalúa una propiedad *de la
+cuenta durante un periodo*: esta cuenta ha repartido en varias transferencias una
+cantidad que habría obligado a declarar. La transacción que cierra el patrón no
+es más sospechosa que las anteriores.
+
+La primera implementación emitía una detección por cada transacción que mantenía
+la ventana por encima del umbral, lo que producía una mediana de dos alertas por
+cuenta y hasta diez en el peor caso. El detector no señalaba un patrón, señalaba
+repetidamente cada pieza del patrón. La versión actual emite **una detección por
+cuenta**, aplicando un periodo de enfriamiento tras el cual la cuenta vuelve a
+ser elegible. El efecto sobre las métricas se recoge en la validación.
+
+**Elección de los parámetros.** El umbral se mantiene en 10 000 €, el mismo que
+emplea la regla de integración y con idéntica justificación normativa. El
+acumulado exigido se fija también en 10 000 € por coherencia con la definición:
+lo que debe superarse es precisamente el importe que habría obligado a declarar.
+La ventana de 48 h cubre el percentil 75 de la duración de los casos observados,
+y el mínimo de dos transferencias es la mediana. El enfriamiento de 168 h es una
+decisión operativa: busca que un mismo caso no se notifique dos veces dentro del
+plazo razonable de revisión de un expediente.
+
+| Parámetro | Defecto | Descripción |
+|---|---|---|
+| `STRUCTURING_ENABLED` | `true` | Activa o desactiva la regla |
+| `STRUCTURING_TRANSFER_TYPE` | `SEPA_CT` | Tipo de operación evaluado |
+| `STRUCTURING_THRESHOLD` | `10000` | Importe máximo de cada transferencia |
+| `STRUCTURING_MIN_TRANSFERS` | `2` | Transferencias mínimas en la ventana |
+| `STRUCTURING_MIN_TOTAL` | `10000` | Suma acumulada mínima en la ventana |
+| `STRUCTURING_WINDOW_HOURS` | `48` | Amplitud de la ventana deslizante |
+| `STRUCTURING_COOLDOWN_HOURS` | `168` | Enfriamiento entre detecciones de una misma cuenta |
+
+**Estado y consumo de memoria.** Cada cuenta de origen mantiene una cola con sus transferencias candidatas recientes; al procesar una operación se descartan las que han quedado fuera de la ventana. Se guarda además el instante de la última detección de cada cuenta, para aplicar el enfriamiento. El estado crece con el número de cuentas activas y no con el volumen de transacciones procesadas.
+
+El servicio ejecuta periódicamente una purga que elimina las cuentas cuya última operación quedó fuera de la ventana, ya que no pueden contribuir a ninguna detección hasta que vuelvan a operar, momento en el que su cola se recrea. Sobre samples/laundering_cases, 47 282 transacciones dejan 434 cuentas en memoria sin purga, 232 purgando cada 1 000 eventos y 157 purgando cada 100. Las detecciones emitidas son idénticas en los tres casos, de modo que la purga reduce el consumo sin alterar el resultado.
+
+Tiempo del evento frente a reloj del servicio: la ventana se calcula sobre la marca temporal que viaja en el evento y no sobre la hora del servidor. La diferencia es relevante porque el inyector admite reproducción acelerada: con el reloj del servicio, una ventana de 48 horas del conjunto de datos transcurriría en segundos reales y no llegaría a cerrarse nunca. Tomando el tiempo del evento, la regla produce el mismo resultado en los tres modos de reproducción. El orden de llegada importa por el mismo motivo: la regla solo es correcta si las operaciones de una misma cuenta llegan ordenadas, lo que el particionado por nameOrig garantiza a lo largo de toda la cadena.
+
+Pérdida de estado ante un reinicio: a diferencia de la regla de integración, que se resuelve con la transacción en curso, esta depende de un estado que reside únicamente en memoria. Si el servicio se reinicia, las ventanas se vacían y durante las 48 horas siguientes la regla detectará de menos, al no recordar las transferencias anteriores a la interrupción. Las detecciones ya emitidas no se ven afectadas, puesto que residen en el topic de salida.
+
+Resolverlo exigiría persistir el estado en un almacén externo o reconstruirlo al arrancar reprocesando la ventana desde el topic de entrada. Ambas opciones son viables, ya que el consumidor podría retroceder su posición de lectura, pero introducen una dependencia adicional o un tiempo de arranque proporcional al volumen de la ventana. Se ha optado por asumir la limitación, dado que en el entorno experimental los reinicios son controlados y la pérdida es temporal y acotada.
+
+#### Validación
+
+El acierto se define sobre la cuenta: una detección es correcta si la cuenta
+señalada tiene alguna operación etiquetada como fraccionamiento.
+
+**Efecto de la unidad de alerta**
+
+| Unidad | Alertas | Precisión | Exhaustividad | F1 |
+|---|---|---|---|---|
+| Transacción | 277 | 0,3574 | 0,2845 | 0,3168 |
+| **Cuenta** | **123** | **0,4174** | **0,4211** | **0,4192** |
+
+Las tres métricas mejoran a la vez, lo que es poco habitual: no se trata de un
+intercambio entre precisión y exhaustividad sino de una medición más adecuada al
+objeto. El volumen de alertas se reduce a la mitad. La condición de disparo es
+idéntica en ambas filas; lo único que cambia es qué se cuenta como una alerta.
+
+**Composición de las cuentas señaladas**
+
+De las 115 cuentas señaladas, 48 tienen operaciones de fraccionamiento, 66 están
+implicadas en blanqueo de otra tipología y **una sola opera exclusivamente de
+forma legítima**.
+
+La regla discrimina por tanto entre operativa lícita e ilícita, pero no atribuye
+correctamente la tipología. El motivo es que las distintas tipologías de este
+conjunto comparten instrumento (`SEPA_CT`), rango de importes y naturaleza de las
+cuentas implicadas; lo único que las separa es la estructura que forman, y esa
+estructura no se reconstruye con la información disponible en el flujo.
+
+Conviene no sobreinterpretar el dato de que 114 de 115 cuentas señaladas estén
+implicadas en blanqueo. En esta muestra lo están 284 de las 434 cuentas, de modo
+que la cifra refleja sobre todo la concentración deliberada de casos. Cuantificar
+con rigor la separación entre lícito e ilícito exigiría una muestra con una
+proporción realista de cuentas limpias.
+
+**Sensibilidad**
+
+| Ventana | Mín. transf. | Acumulado | Detecciones | Precisión | Exhaustividad | F1 |
+|---|---|---|---|---|---|---|
+| 24 h | 2 | 10 000 € | 75 | 0,4306 | 0,2719 | 0,3333 |
+| 24 h | 3 | 10 000 € | 46 | 0,5435 | 0,2193 | 0,3125 |
+| **48 h** | **2** | **10 000 €** | **123** | **0,4174** | **0,4211** | **0,4192** |
+| 48 h | 2 | 15 000 € | 45 | 0,5333 | 0,2105 | 0,3019 |
+| 48 h | 2 | 20 000 € | 18 | 0,6667 | 0,1053 | 0,1818 |
+| 48 h | 3 | 10 000 € | 90 | 0,4186 | 0,3158 | 0,3600 |
+| 72 h | 2 | 10 000 € | 151 | 0,4104 | 0,4825 | 0,4435 |
+| 72 h | 2 | 20 000 € | 28 | 0,6429 | 0,1579 | 0,2535 |
+
+Endurecer el acumulado mejora la precisión y degrada la exhaustividad con mucha
+mayor intensidad: pasar de 10 000 € a 20 000 € sube la precisión del 42 % al 67 %
+pero deja sin detectar nueve de cada diez casos.
+
+> **Advertencia sobre la elección de parámetros.** Las muestras semanales
+> sugieren una configuración distinta: con un acumulado de 20 000 €, la precisión
+> sobre `dev_week` asciende a 0,750. Esa mejora aparente no debe adoptarse. Por
+> un lado, `dev_week` contiene únicamente ocho cuentas que fraccionan, y con esa
+> cantidad un acierto de más o de menos desplaza la precisión más de diez puntos.
+> Por otro, la confirmación sobre `realtime_week` es ilusoria: ambas muestras
+> comparten el 95,6 % de sus transacciones y las mismas ocho cuentas, de modo que
+> no constituyen validaciones independientes. Se mantiene el valor normativo.
+
+**Valores de referencia por muestra**
+
+| Muestra | Transacciones | Cuentas con fraccionamiento | Detecciones | VP | FP | Precisión | Exhaustividad |
+|---|---|---|---|---|---|---|---|
+| `smoke_day` | 10 222 | 4 | 2 | 0 | 2 | 0,0000 | 0,0000 |
+| `dev_week` | 42 045 | 8 | 14 | 4 | 10 | 0,2857 | 0,5000 |
+| `laundering_cases` | 47 282 | 114 | 123 | 48 | 67 | 0,4174 | 0,4211 |
+
+**Limitación de las etiquetas.** El campo `structuring_threshold_proximity` de
+`typology_details.csv` correlaciona exactamente −1 con el importe, de donde se
+deduce que el generador emplea un umbral de 10 000 €. Sin embargo, 72 de las 348
+operaciones etiquetadas como fraccionamiento, el 20,7 %, superan ese umbral, lo
+que contradice la definición del patrón: una transferencia de 13 700 € no
+fracciona nada. Ninguna regla construida sobre la definición doctrinal puede
+recuperar esas operaciones, de modo que el techo de exhaustividad no es un límite
+de la regla sino de la correspondencia entre la etiqueta y el fenómeno que
+nombra.
+
+Por este motivo la regla se emite con severidad media, frente a la severidad alta
+de la integración, y conviene valorar su activación en función del volumen de
+alertas que el equipo de cumplimiento pueda absorber.
+
+El procedimiento completo de medición está documentado en
+`notebooks/validacion_structuring.ipynb`.
