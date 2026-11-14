@@ -9,7 +9,8 @@ flowchart LR
     T[[transactions.enriched]] --> D[detector]
     D --> R1[integration]
     D --> R2[structuring]
-    R1 & R2 --> E[[detections.raw]]
+    D --> R3[layering]
+    R1 & R2 & R3 --> E[[detections.raw]]
     E --> G[gui]
 ```
 
@@ -76,8 +77,14 @@ El campo `evidence` recoge los datos que motivaron la detección, de modo que el
 analista de cumplimiento pueda justificar la decisión sin consultar el flujo
 original. Su contenido es específico de cada regla por diseño: la de integración
 aporta la ficha del comercio, la de fraccionamiento el recuento y la suma de la
-ventana. La versión del esquema permanece en `v1` mientras el sobre del evento
+ventana, y la de estratificación añade a esas dos el número de destinos
+distintos. La versión del esquema permanece en `v1` mientras el sobre del evento
 no varíe; la versión de la lógica aplicada viaja en el campo `rule`.
+
+Las dos reglas con estado incorporan además `importe_acumulado`, la suma de la
+ventana completa, que es la magnitud relevante para quien revise la alerta: en
+una detección de este tipo el campo `amount` recoge únicamente la operación que
+cerró el patrón y por sí solo no transmite el alcance de lo señalado.
 
 El campo `severity` tampoco es fijo: cada regla emite con la gravedad que
 corresponde a su fiabilidad, según se indica en su apartado.
@@ -407,3 +414,143 @@ alertas que el equipo de cumplimiento pueda absorber.
 
 El procedimiento completo de medición está documentado en
 `notebooks/validacion_structuring.ipynb`.
+
+### Layering
+
+La estratificación es la fase intermedia del blanqueo: entre la colocación de los
+fondos y su reincorporación a la economía legal se interponen movimientos cuyo
+único objeto es romper el rastro que une el dinero con su origen.
+
+**El patrón canónico no está en los datos.** La forma de manual de la
+estratificación es la cadena: la cuenta A transfiere a B y B transfiere a C,
+de modo que el rastro se alarga en saltos sucesivos. Antes de implementar nada se
+comprobó si esa estructura existe en la muestra, y no existe. Las cuentas que
+reciben fondos en operaciones etiquetadas como estratificación sí vuelven a
+emitir después —244 transferencias en `dev_week`—, pero todas esas emisiones
+están etiquetadas como operativa normal: el generador construye el primer salto y
+no el segundo. Perseguir la cadena sobre estos datos no habría medido nada,
+porque no hay ningún segundo salto que encontrar.
+
+**Reformulación.** La regla se construye por tanto sobre la traza que sí
+permanece en el lado del emisor: la dispersión. Una cuenta que en pocos días
+reparte varias transferencias materiales entre destinos distintos presenta la
+morfología de un reparto deliberado, y esa morfología es observable con una sola
+pasada sobre el flujo.
+
+El perfil medido respalda la reformulación, pero solo si se mira por encima del
+suelo de materialidad. Contando las transferencias SEPA de 1 000 € o más, las
+cuentas implicadas en estratificación median 11 operaciones hacia 8,5 destinos
+distintos sobre `laundering_cases`, frente a 5 operaciones hacia 5 destinos en el
+resto de cuentas; sobre `dev_week` la separación es de 3 operaciones hacia 3
+destinos frente a 1 hacia 1. Sin ese suelo la distinción se borra: medidas sobre
+todas las transferencias SEPA, ambos grupos median 12 destinos distintos y la
+morfología deja de separar nada. Esto es lo que justifica el parámetro y lo que
+anticipa el resultado de la exploración de sensibilidad.
+
+La condición adoptada es la siguiente. Se consideran únicamente transferencias
+SEPA de 1 000 € o más. Si una cuenta de origen acumula al menos tres de ellas
+dentro de una ventana de 72 horas y esas transferencias se dirigen a tres
+destinos distintos o más, se emite una detección sobre la cuenta, que no vuelve a
+ser elegible durante las 168 horas siguientes.
+
+**Elección de los parámetros.** La mecánica de estado es la misma que la del
+fraccionamiento, y la diferencia está en la condición: donde el fraccionamiento
+acumula importe por debajo de un umbral, la estratificación cuenta destinos
+distintos por encima de un suelo. El suelo de materialidad de 1 000 € es el
+parámetro decisivo y no tiene origen normativo sino empírico: sin él, y dejando
+el resto de la configuración intacta, la regla señala 355 cuentas con una
+precisión de 0,2986, porque dispersar importes pequeños entre muchos destinos es
+también el perfil de una cuenta corriente ordinaria pagando recibos. La ventana de 72 h y el mínimo de tres destinos son los valores
+que maximizan F1 en la exploración recogida más abajo. El enfriamiento de 168 h se
+mantiene por coherencia con el fraccionamiento.
+
+| Parámetro | Defecto | Descripción |
+|---|---|---|
+| `LAYERING_ENABLED` | `true` | Activa o desactiva la regla |
+| `LAYERING_TRANSFER_TYPE` | `SEPA_CT` | Tipo de operación evaluado |
+| `LAYERING_AMOUNT_FLOOR` | `1000` | Importe mínimo para que una transferencia cuente |
+| `LAYERING_MIN_TRANSFERS` | `3` | Transferencias mínimas en la ventana |
+| `LAYERING_MIN_DESTINATIONS` | `3` | Destinos distintos mínimos en la ventana |
+| `LAYERING_WINDOW_HOURS` | `72` | Amplitud de la ventana deslizante |
+| `LAYERING_COOLDOWN_HOURS` | `168` | Enfriamiento entre detecciones de una misma cuenta |
+
+**Estado y consumo de memoria.** Cada cuenta de origen mantiene una cola con sus transferencias candidatas recientes, de la que se descartan las que quedan fuera de la ventana; a diferencia del fraccionamiento, cada entrada guarda además la cuenta de destino, necesaria para contar destinos distintos. El estado crece con el número de cuentas activas y no con el volumen de transacciones procesadas. Sobre `samples/laundering_cases`, 47 282 transacciones dejan 429 cuentas en memoria sin purga, 102 como máximo purgando cada 1 000 eventos y 74 purgando cada 100. Las 166 detecciones emitidas son idénticas en los tres casos, de modo que la purga reduce el consumo sin alterar el resultado.
+
+Las consideraciones sobre el tiempo del evento frente al reloj del servicio, el
+orden de llegada garantizado por el particionado y la pérdida de estado ante un
+reinicio son las mismas que se detallan en la regla de fraccionamiento, con la
+ventana de 72 horas en lugar de 48. Ambas reglas comparten de hecho la lectura de
+la marca temporal, extraída a `rules/comun.py`.
+
+#### Validación
+
+El acierto se define sobre la cuenta, igual que en el fraccionamiento: una
+detección es correcta si la cuenta señalada tiene alguna operación etiquetada
+como estratificación.
+
+**Valores de referencia por muestra**
+
+| Muestra | Transacciones | Cuentas con estratificación | Detecciones | VP | FP | Precisión | Exhaustividad |
+|---|---|---|---|---|---|---|---|
+| `smoke_day` | 10 222 | 13 | 3 | 2 | 1 | 0,6667 | 0,1538 |
+| `dev_week` | 42 045 | 13 | 31 | 6 | 25 | 0,1935 | 0,4615 |
+| `laundering_cases` | 47 282 | 114 | 131 | 83 | 48 | 0,6336 | 0,7281 |
+
+Sobre `laundering_cases` la regla alcanza un F1 de 0,6776, el mejor de las tres
+tipologías después de la integración. Las 131 cuentas señaladas corresponden a
+166 eventos de disparo, de modo que el enfriamiento consolida en una sola alerta
+los repartos que se prolongan más de una semana.
+
+**La precisión depende de la muestra en que se mide**
+
+La misma regla, con los mismos parámetros, pasa de una precisión de 0,6336 sobre
+`laundering_cases` a 0,1935 sobre `dev_week`. La diferencia no está en el
+algoritmo sino en la composición de cada muestra: en `laundering_cases` el 65 % de
+las cuentas está implicado en blanqueo, mientras que en `dev_week` lo está el
+0,3 %. Cuando el fenómeno es raro, cada falso positivo pesa mucho más, y una regla
+morfológica como esta señala necesariamente cuentas legítimas con operativa
+intensa.
+
+Este efecto no es un defecto de la medición sino el motivo por el que las cifras
+obtenidas sobre una muestra concentrada no deben presentarse como rendimiento
+esperable en producción. La curva completa se recoge en
+`notebooks/sensibilidad_layering.png`.
+
+**Composición de las cuentas señaladas**
+
+De las 131 cuentas señaladas en `laundering_cases`, 83 tienen operaciones de
+estratificación, 43 están implicadas en blanqueo de otra tipología y **cinco
+operan exclusivamente de forma legítima**. La regla discrimina por tanto entre
+operativa lícita e ilícita mejor de lo que atribuye la tipología, igual que
+ocurría con el fraccionamiento y por el mismo motivo: las tipologías de este
+conjunto comparten instrumento y rango de importes, y lo único que las separa es
+la estructura que forman. Vale aquí la misma advertencia: con 284 de 434 cuentas
+implicadas en blanqueo, la cifra refleja sobre todo la concentración deliberada
+de casos.
+
+**Sensibilidad** (sobre `laundering_cases`)
+
+| Ventana | Destinos | Suelo | Detecciones | Precisión | Exhaustividad | F1 |
+|---|---|---|---|---|---|---|
+| 48 h | 3 | 0 € | 319 | 0,3103 | 0,8684 | 0,4573 |
+| 48 h | 3 | 1 000 € | 105 | 0,6000 | 0,5526 | 0,5753 |
+| 48 h | 3 | 5 000 € | 29 | 0,5862 | 0,1491 | 0,2378 |
+| 48 h | 4 | 1 000 € | 27 | 0,3704 | 0,0877 | 0,1418 |
+| 72 h | 3 | 0 € | 355 | 0,2986 | 0,9298 | 0,4520 |
+| **72 h** | **3** | **1 000 €** | **131** | **0,6336** | **0,7281** | **0,6776** |
+| 72 h | 3 | 5 000 € | 41 | 0,6585 | 0,2368 | 0,3484 |
+| 72 h | 4 | 1 000 € | 54 | 0,5741 | 0,2719 | 0,3690 |
+| 72 h | 5 | 1 000 € | 18 | 0,5000 | 0,0789 | 0,1364 |
+
+La configuración adoptada es la que maximiza F1 en toda la rejilla explorada.
+Exigir un cuarto destino distinto cuesta más de la mitad de la exhaustividad sin
+mejorar la precisión, y subir el suelo a 5 000 € apenas la mejora mientras deja
+sin detectar tres de cada cuatro casos. El suelo de 1 000 € es, en cambio, el
+parámetro que más aporta: eliminarlo multiplica por 2,7 el volumen de alertas y
+reduce la precisión a menos de la mitad.
+
+Por este motivo la regla se emite con severidad media, igual que el
+fraccionamiento y frente a la severidad alta de la integración.
+
+El procedimiento completo de medición está documentado en
+`notebooks/validacion_layering.ipynb`.

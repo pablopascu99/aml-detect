@@ -24,25 +24,13 @@ Para que sea correcto, las operaciones de una misma cuenta deben llegar
 ordenadas, lo que garantiza el particionado por `nameOrig`.
 """
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+
+from .comun import importe_de, instante_de
 
 
 NOMBRE = "structuring"
 VERSION = "structuring.v1"
-
-
-def _instante(evento):
-    """Marca temporal del evento, normalizada a UTC."""
-    valor = evento.get("timestamp")
-    if not valor:
-        return None
-    try:
-        momento = datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if momento.tzinfo is None:
-        momento = momento.replace(tzinfo=timezone.utc)
-    return momento.astimezone(timezone.utc)
 
 
 class Regla:
@@ -109,14 +97,11 @@ class Regla:
         if evento.get("type") != settings.structuring_transfer_type:
             return None
 
-        try:
-            importe = float(evento.get("amount"))
-        except (TypeError, ValueError):
-            return None
-        if importe >= settings.structuring_threshold:
+        importe = importe_de(evento)
+        if importe is None or importe >= settings.structuring_threshold:
             return None
 
-        instante = _instante(evento)
+        instante = instante_de(evento)
         if instante is None:
             return None
         self.ultimo_instante = instante
@@ -144,7 +129,7 @@ class Regla:
             "rule": VERSION,
             "evidence": {
                 "transaction_id": evento.get("transaction_id"),
-                "amount": importe,
+                "amount": round(importe, 2),
                 "importe_acumulado": round(acumulado, 2),
                 "transferencias": len(cola),
                 "ventana_horas": settings.structuring_window_hours,

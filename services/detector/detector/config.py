@@ -31,6 +31,14 @@ class Settings:
     structuring_min_total: float
     structuring_window_hours: float
     structuring_cooldown_hours: float
+    # --- Regla de estratificacion ---
+    layering_enabled: bool
+    layering_transfer_type: str
+    layering_amount_floor: float
+    layering_min_transfers: int
+    layering_min_destinations: int
+    layering_window_hours: float
+    layering_cooldown_hours: float
 
     @classmethod
     def from_env(cls):
@@ -51,6 +59,13 @@ class Settings:
             structuring_min_total=float(_env("STRUCTURING_MIN_TOTAL", 10000)),
             structuring_window_hours=float(_env("STRUCTURING_WINDOW_HOURS", 48)),
             structuring_cooldown_hours=float(_env("STRUCTURING_COOLDOWN_HOURS", 168)),
+            layering_enabled=_bool(_env("LAYERING_ENABLED", "true")),
+            layering_transfer_type=_env("LAYERING_TRANSFER_TYPE", "SEPA_CT"),
+            layering_amount_floor=float(_env("LAYERING_AMOUNT_FLOOR", 1000)),
+            layering_min_transfers=int(_env("LAYERING_MIN_TRANSFERS", 3)),
+            layering_min_destinations=int(_env("LAYERING_MIN_DESTINATIONS", 3)),
+            layering_window_hours=float(_env("LAYERING_WINDOW_HOURS", 72)),
+            layering_cooldown_hours=float(_env("LAYERING_COOLDOWN_HOURS", 168)),
         )
         if settings.integration_amount_threshold <= 0:
             raise ValueError("INTEGRATION_AMOUNT_THRESHOLD must be > 0")
@@ -64,6 +79,18 @@ class Settings:
             raise ValueError("STRUCTURING_WINDOW_HOURS must be > 0")
         if settings.structuring_cooldown_hours < 0:
             raise ValueError("STRUCTURING_COOLDOWN_HOURS must be >= 0")
+        if settings.layering_amount_floor < 0:
+            raise ValueError("LAYERING_AMOUNT_FLOOR must be >= 0")
+        if settings.layering_min_transfers < 2:
+            raise ValueError("LAYERING_MIN_TRANSFERS must be >= 2")
+        if settings.layering_min_destinations < 2:
+            raise ValueError("LAYERING_MIN_DESTINATIONS must be >= 2")
+        if settings.layering_min_destinations > settings.layering_min_transfers:
+            raise ValueError("LAYERING_MIN_DESTINATIONS must be <= LAYERING_MIN_TRANSFERS")
+        if settings.layering_window_hours <= 0:
+            raise ValueError("LAYERING_WINDOW_HOURS must be > 0")
+        if settings.layering_cooldown_hours < 0:
+            raise ValueError("LAYERING_COOLDOWN_HOURS must be >= 0")
         if settings.log_every <= 0:
             raise ValueError("LOG_EVERY must be > 0")
         return settings

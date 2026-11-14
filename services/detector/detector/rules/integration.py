@@ -11,6 +11,8 @@ contrapartida esta dada de alta como comercio, y `null` en caso contrario.
 
 Esta regla no mantiene estado: se resuelve con la transaccion en curso.
 """
+from .comun import importe_de
+
 
 NOMBRE = "integration"
 VERSION = "integration.v2"
@@ -33,12 +35,8 @@ class Regla:
         if not comercio:
             return None
 
-        try:
-            importe = float(evento.get("amount"))
-        except (TypeError, ValueError):
-            return None
-
-        if importe <= self.settings.integration_amount_threshold:
+        importe = importe_de(evento)
+        if importe is None or importe <= self.settings.integration_amount_threshold:
             return None
 
         return {
@@ -47,7 +45,7 @@ class Regla:
             "rule": VERSION,
             "evidence": {
                 "transaction_id": evento.get("transaction_id"),
-                "amount": importe,
+                "amount": round(importe, 2),
                 "nameDest": evento.get("nameDest"),
                 "merchant_category": comercio.get("category"),
                 "merchant_risk_level": comercio.get("risk_level"),
