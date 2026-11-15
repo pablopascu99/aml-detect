@@ -5,6 +5,8 @@ CONSTRAINTS = [
     "CREATE CONSTRAINT city_key IF NOT EXISTS FOR (c:City) REQUIRE c.key IS UNIQUE",
     "CREATE CONSTRAINT account_iban IF NOT EXISTS FOR (a:Account) REQUIRE a.iban IS UNIQUE",
     "CREATE CONSTRAINT transaction_id IF NOT EXISTS FOR (t:Transaction) REQUIRE t.transaction_id IS UNIQUE",
+    "CREATE CONSTRAINT alert_id IF NOT EXISTS FOR (a:Alert) REQUIRE a.alert_id IS UNIQUE",
+    "CREATE CONSTRAINT case_id IF NOT EXISTS FOR (c:Case) REQUIRE c.case_id IS UNIQUE",
 ]
 
 INDEXES = [
@@ -13,6 +15,8 @@ INDEXES = [
     "CREATE INDEX tx_type IF NOT EXISTS FOR (t:Transaction) ON (t.type)",
     "CREATE INDEX tx_amount IF NOT EXISTS FOR (t:Transaction) ON (t.amount)",
     "CREATE INDEX tx_category IF NOT EXISTS FOR (t:Transaction) ON (t.category)",
+    "CREATE INDEX alert_priority IF NOT EXISTS FOR (a:Alert) ON (a.priority)",
+    "CREATE INDEX case_status IF NOT EXISTS FOR (c:Case) ON (c.status)",
 ]
 
 # ---- Reference data (account directory) -------------------------------------------------------
@@ -127,5 +131,48 @@ SET agg.count = agg.count + 1,
 RETURN count(t) AS created
 """
 
-SUMMARY_NODES = "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS count ORDER BY label"
+# ---- Alerts and cases (alert-engine) -----------------------------------------------------------
+# Accounts and transactions are matched, never created here: an Account or Transaction created by
+# this statement would lack the attributes the transaction upsert only sets ON CREATE. Links are
+# written from both sides (alert -> case and case -> alert) so arrival order does not matter.
+
+UPSERT_ALERTS = """
+UNWIND $rows AS r
+MERGE (al:Alert {alert_id: r.alert_id})
+SET al += r.props,
+    al.occurred_at = datetime(r.occurred_at),
+    al.created_at = datetime(r.created_at)
+WITH al, r
+OPTIONAL MATCH (a:Account {iban: r.account})
+FOREACH (_ IN CASE WHEN a IS NULL THEN [] ELSE [1] END | MERGE (al)-[:ON_ACCOUNT]->(a))
+WITH al, r
+OPTIONAL MATCH (t:Transaction {transaction_id: r.transaction_id})
+FOREACH (_ IN CASE WHEN t IS NULL THEN [] ELSE [1] END | MERGE (al)-[:TRIGGERED_BY]->(t))
+WITH al, r
+OPTIONAL MATCH (c:Case {case_id: r.case_id})
+FOREACH (_ IN CASE WHEN c IS NULL THEN [] ELSE [1] END | MERGE (c)-[:INCLUDES]->(al))
+RETURN count(al) AS alerts
+"""
+
+# Cases are versioned snapshots: an older or repeated version never overwrites a newer one
+UPSERT_CASES = """
+UNWIND $rows AS r
+MERGE (c:Case {case_id: r.case_id})
+WITH c, r
+WHERE c.version IS NULL OR c.version < r.version
+SET c += r.props,
+    c.opened_at = datetime(r.opened_at),
+    c.updated_at = datetime(r.updated_at),
+    c.first_activity_at = datetime(r.first_activity_at),
+    c.last_activity_at = datetime(r.last_activity_at)
+WITH c, r
+OPTIONAL MATCH (a:Account {iban: r.account})
+FOREACH (_ IN CASE WHEN a IS NULL THEN [] ELSE [1] END | MERGE (c)-[:CONCERNS]->(a))
+WITH c, r
+OPTIONAL MATCH (al:Alert) WHERE al.alert_id IN r.alert_ids
+FOREACH (_ IN CASE WHEN al IS NULL THEN [] ELSE [1] END | MERGE (c)-[:INCLUDES]->(al))
+RETURN count(DISTINCT c) AS cases
+"""
+
+SUMMARY_NODES ="MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS count ORDER BY label"
 SUMMARY_RELS = "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS count ORDER BY type"

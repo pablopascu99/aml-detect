@@ -49,7 +49,8 @@ class Settings:
             group_id=_env("CONSUMER_GROUP", "persister"),
             client_id=_env("CLIENT_ID", "aml-persister"),
             routes=parse_routes(_env(
-                "PERSIST_ROUTES", "transactions.enriched=transactions,detections.raw=detections",
+                "PERSIST_ROUTES",
+                "transactions.enriched=transactions,detections.raw=detections,alerts=alerts,cases=cases",
             )),
             batch_size=int(_env("BATCH_SIZE", 500)),
             poll_timeout=float(_env("POLL_TIMEOUT_SECONDS", 1.0)),

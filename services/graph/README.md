@@ -1,6 +1,6 @@
 # Grafo AML en Neo4j
 
-Base de datos de grafos sobre la que trabajará el detector de tipologías (layering, structuring, integration). Este directorio contiene el esquema ([graph/schema.py](graph/schema.py)), el consumidor de streaming que mantiene el grafo al día ([graph/loader.py](graph/loader.py)), el cargador batch de datos de referencia ([graph/seed.py](graph/seed.py)) y consultas de validación ([cypher/](cypher/)).
+Base de datos de grafos de la plataforma: la red de cuentas y transacciones sobre la que se investigan las tipologías (layering, structuring, integration) y, encima, la capa de investigación con las alertas y los casos del motor de alertas. Este directorio contiene el esquema ([graph/schema.py](graph/schema.py)), el consumidor de streaming que mantiene el grafo al día ([graph/loader.py](graph/loader.py)), el cargador batch de datos de referencia ([graph/seed.py](graph/seed.py)) y consultas de validación ([cypher/](cypher/)).
 
 El grafo se alimenta de dos fuentes:
 
@@ -8,6 +8,7 @@ El grafo se alimenta de dos fuentes:
 |---|---|---|---|
 | `source/reference/account_directory.csv` | `neo4j-seed` (job) | Países, ciudades y las 11.000 cuentas con su ubicación | Cada `docker compose up`; idempotente |
 | Topic `transactions.enriched` | `graph-loader` (consumidor) | Transacciones, `SENT`/`TO` y los agregados `TRANSFERRED_TO` | Continuamente, según llegan |
+| Topics `alerts` y `cases` | `graph-loader` (consumidor) | Alertas y casos del `alert-engine`, enlazados con cuentas y transacciones | Continuamente, según llegan |
 
 El seed también puede cargar recortes de `samples/` en batch (`GRAPH_SAMPLES`), pensado solo para desarrollo offline del detector.
 
@@ -22,6 +23,10 @@ graph LR
     A2 -->|LOCATED_IN| C2[City]
     C1 -->|IN_COUNTRY| P1[Country]
     C2 -->|IN_COUNTRY| P2[Country]
+    K[Case] -->|INCLUDES| AL[Alert]
+    AL -->|TRIGGERED_BY| T
+    AL -->|ON_ACCOUNT| A1
+    K -->|CONCERNS| A1
 ```
 
 ### Nodos
@@ -32,6 +37,8 @@ graph LR
 | `City` | `key` = `país\|ciudad` | `name`, `region`, `country` | ídem |
 | `Account` + `Customer` o `Merchant` | `iban` | `kind`, `country`, `postcode`, `community` (comunidad Louvain usada en la europeización) | ídem |
 | `Transaction` | `transaction_id` | `timestamp` (datetime con zona), `source_timestamp` (fecha original del dataset), `type`, `amount`, `currency`, `category`, `oldbalance_orig`, `newbalance_orig`, `payment_method`, `is_cross_border`, `counterparty_is_eu`, `counterparty_is_high_risk`, `device_type`, `device_os`, `ip_address`, `amount_vs_average`, `customer_risk_score`, `category_risk`, `risk_score`, `unusual_time`, `unusual_location`, `sender_degree`, `sender_clustering`, `merchant_category`, `merchant_risk_level`, `merchant_avg_transaction` | `transactions.enriched` (o `samples/<x>/transactions.csv` + `enrichment.csv` en batch) |
+| `Alert` | `alert_id` | `detection_id`, `typology`, `aml_stage`, `rule`, `severity`, `risk_score`, `priority`, `risk_factors` (nombres), `amount`, `case_id`, `occurred_at`, `created_at` | `alerts` |
+| `Case` | `case_id` | `version`, `account`, `status`, `priority`, `risk_score`, `alert_count`, `typologies`, `aml_stages`, `amount_flagged`, `risk_factors` (nombres), `summary`, `rationale` (párrafos del fundamento), `recommended_action`, `opened_at`, `updated_at`, `first_activity_at`, `last_activity_at` | `cases` |
 
 ### Relaciones
 
@@ -42,22 +49,27 @@ graph LR
 | `TRANSFERRED_TO` | `Account` → `Account` | `count`, `total_amount`, `first_at`, `last_at`, `cross_border_count` | Arista agregada: caminos, ciclos, fan-in/fan-out sin pasar por los nodos `Transaction` |
 | `LOCATED_IN` | `Account` → `City` | — | Riesgo geográfico |
 | `IN_COUNTRY` | `City` → `Country` | — | Riesgo geográfico |
+| `ON_ACCOUNT` | `Alert` → `Account` | — | Cuenta señalada |
+| `TRIGGERED_BY` | `Alert` → `Transaction` | — | Operación que cerró el patrón |
+| `INCLUDES` | `Case` → `Alert` | — | Alertas correlacionadas en el caso |
+| `CONCERNS` | `Case` → `Account` | — | Cuenta investigada; punto de partida para unir casos a través de `TRANSFERRED_TO` |
 
 ### Decisiones de diseño
 
-- **Híbrido nodo + arista agregada.** `Transaction` como nodo permite colgar atributos y, en el futuro, relaciones (p. ej. alertas). `TRANSFERRED_TO` da caminos de un salto por transferencia: layering de 3 saltos = `(a)-[:TRANSFERRED_TO*3]->(d)`. En streaming se actualiza de forma incremental; en carga batch se recalcula completa.
+- **Híbrido nodo + arista agregada.** `Transaction` como nodo permite colgar atributos y relaciones (hoy, `(:Alert)-[:TRIGGERED_BY]->(:Transaction)`). `TRANSFERRED_TO` da caminos de un salto por transferencia: layering de 3 saltos = `(a)-[:TRANSFERRED_TO*3]->(d)`. En streaming se actualiza de forma incremental; en carga batch se recalcula completa.
 - **Idempotente bajo entrega at-least-once.** El `MERGE` de `Transaction` marca si el nodo se acaba de crear y los contadores de `TRANSFERRED_TO` solo se incrementan en ese caso, de modo que un evento reentregado por Kafka no duplica nodos ni infla agregados. Verificado reentregando los 42k eventos de una semana completa: `created=0`, cero aristas infladas ([tests/idempotency_smoke.py](tests/idempotency_smoke.py)).
 - **Dos ejes temporales.** `Transaction.timestamp` es el instante del evento en el stream (rebasado al reloj actual por el inyector) y es el que deben usar las ventanas del detector; `Transaction.source_timestamp` conserva la fecha original del dataset para trazabilidad. La carga batch desde `samples/` solo tiene la fecha original, así que no conviene mezclar batch y stream en el mismo grafo sin `GRAPH_RESET`.
 - **IP y dispositivo como propiedades, no nodos.** En el dataset las IPs son prácticamente únicas por transacción (1.089.859 IPs para 1.090.000 operaciones, 141 compartidas entre cuentas) y el dispositivo son 12 combinaciones tipo/SO: como nodos solo añadirían ruido. Si un dataset futuro tuviera IPs reutilizadas, bastaría con añadir `(:Transaction)-[:FROM_IP]->(:IP)` en `schema.py`.
 - **Comercios son `Account`.** `nameDest` de un pago a comercio es el IBAN del comercio, así que vive en el mismo espacio de identificadores con etiqueta `Merchant`. La categoría y el nivel de riesgo del comercio varían por operación en el generador, por eso van en `Transaction` (`merchant_*`).
 - **Sin identificadores del dataset original.** El id original de AMLNet (`C9666`, `M757`) y el número de fila del CSV fuente no se cargan: en producción no existirían y en el grafo solo confunden (parecen ids australianos). El único identificador de cuenta es el IBAN. La correspondencia IBAN ↔ id original queda fuera del sistema, en `source/reference/account_directory.csv`, igual que las etiquetas.
+- **Alertas y casos como nodos.** Permiten preguntas que ni MongoDB ni el motor de alertas responden solos: qué casos abiertos están conectados por transferencias, o qué contrapartes comparten varias cuentas señaladas. Las alertas y los casos **no crean** cuentas ni transacciones (solo las enlazan si existen), para no dejar nodos `Account` o `Transaction` sin los atributos que el upsert de transacciones solo fija al crearlos. Los enlaces caso–alerta se escriben desde ambos lados, así que el orden de llegada no importa. El caso es una instantánea versionada: una versión igual o anterior a la cargada se ignora. La cronología detallada del caso (lista de mapas) no cabe como propiedad en Neo4j y queda en MongoDB.
 - **Etiquetas de verdad conocida fuera del grafo.** Ni `isMoneyLaundering` ni la tipología se cargan; la evaluación del detector se hace cruzando `transaction_id` con `samples/<x>/labels.csv`.
 - **Timestamps con zona.** Los CSV traen hora local naive; el cargador la etiqueta con `SOURCE_TIMEZONE` (`Europe/Madrid`), de modo que `datetime` en Neo4j es correcto incluso con el cambio de hora (la semana `dev_week` pasa de `+02:00` a `+01:00` el 26 de octubre).
 - **Idempotencia.** Todo es `MERGE` por clave; relanzar la carga no duplica nada. Las cuentas que aparezcan en transacciones pero no en el directorio las crea el `graph-loader` con el país y la ciudad del enrichment (origen) o solo el país (destino).
 
 ### Constraints e índices
 
-Unicidad: `Country.code`, `City.key`, `Account.iban`, `Transaction.transaction_id`. Índices: `Account.kind`, `Transaction.timestamp`, `Transaction.type`, `Transaction.amount`, `Transaction.category`.
+Unicidad: `Country.code`, `City.key`, `Account.iban`, `Transaction.transaction_id`, `Alert.alert_id`, `Case.case_id`. Índices: `Account.kind`, `Transaction.timestamp`, `Transaction.type`, `Transaction.amount`, `Transaction.category`, `Alert.priority`, `Case.status`.
 
 ## 2. Despliegue
 
@@ -79,6 +91,8 @@ Consumidor de `transactions.enriched` (grupo `graph-loader`). Por cada lote de h
 2. crea o actualiza el nodo `Transaction` con todos los atributos del evento y del enrichment;
 3. crea `SENT` y `TO`;
 4. solo si la transacción es nueva, incrementa `TRANSFERRED_TO` (`count`, `total_amount`, `first_at`, `last_at`, `cross_border_count`).
+
+Consume además `alerts` y `cases` (`ALERTS_TOPIC` / `CASES_TOPIC`; vacíos los desactivan). Dentro de cada lote aplica, en una misma transacción y en este orden, [`UPSERT_EVENTS`](graph/schema.py), [`UPSERT_ALERTS`](graph/schema.py) y [`UPSERT_CASES`](graph/schema.py): primero las transacciones, para que las alertas encuentren su `Transaction`, y después las alertas, para que los casos las enlacen.
 
 El offset se confirma en Kafka después de que Neo4j haya hecho commit del lote. Si el servicio cae a mitad, el lote se reprocesa sin efectos secundarios. Eventos no parseables se registran y se saltan (ya fueron a la DLQ del enricher). Rendimiento observado: ~1.000-1.400 ev/s en backlog, latencia de pocos segundos en directo. Escalable con `docker compose up -d --scale graph-loader=2` (los `MERGE` concurrentes sobre la misma arista se serializan por bloqueo; con más instancias el driver reintenta los deadlocks transitorios).
 
@@ -121,7 +135,8 @@ Referencia: `dev_week` (42k transacciones) carga en ~35 s. `laundering_cases` cu
 | `GRAPH_SAMPLES` | vacío | seed | Recortes a cargar en batch, separados por comas |
 | `GRAPH_RESET` | `false` | seed | Vaciar el grafo antes de cargar |
 | `GRAPH_LOADER_BATCH_SIZE` | `200` | loader | Eventos por `UNWIND` |
-| `ENRICHED_TOPIC` | `transactions.enriched` | loader | Topic de entrada |
+| `ENRICHED_TOPIC` | `transactions.enriched` | loader | Topic de transacciones |
+| `ALERTS_TOPIC` / `CASES_TOPIC` | `alerts` / `cases` | loader | Topics de alertas y casos (vacío = no cargarlos) |
 | `NEO4J_PASSWORD` | `aml-detect` | ambos | Contraseña del usuario `neo4j` |
 | `SOURCE_TIMEZONE` | `Europe/Madrid` | ambos | Zona de las fechas originales del dataset |
 | `NEO4J_HEAP` / `NEO4J_PAGECACHE` | `1G` / `512M` | neo4j | Memoria del servidor |

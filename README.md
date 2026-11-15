@@ -1,6 +1,6 @@
 # aml-detect
 
-Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI, Neo4j), el inyector de transacciones en streaming, el motor de enriquecimiento, el grafo, el detector de tipologías, el registro persistente en MongoDB, la interfaz gráfica y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
+Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI, Neo4j), el inyector de transacciones en streaming, el motor de enriquecimiento, el grafo, el detector de tipologías, el motor de alertas y casos, el registro persistente en MongoDB, la interfaz gráfica y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
 
 ```mermaid
 flowchart LR
@@ -15,10 +15,13 @@ flowchart LR
     T2 -->|graph-loader| G
     T2 --> D[detector]
     D --> DR[[detections.raw]]
-    D -.->|futuro: Alert Engine| A[[alerts]]
-    T2 -->|persister| MR[(MongoDB<br/>aml.transactions<br/>aml.detections)]
+    DR --> AE[alert-engine]
+    AE --> A[[alerts]]
+    AE --> CS[[cases<br/>compactado]]
+    A & CS -->|graph-loader| G
+    T2 -->|persister| MR[(MongoDB<br/>aml.transactions · aml.detections<br/>aml.alerts · aml.cases)]
     DR -->|persister| MR
-    A -.->|futuro| MR
+    A & CS -->|persister| MR
     DR --> GUI[gui :8501]
     G --> GUI
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
@@ -30,13 +33,14 @@ flowchart LR
 ## Estructura
 
 ```text
-docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, detector, persister, gui, injector
+docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, detector, alert-engine, persister, gui, injector
 .env.example              # parámetros de los servicios
 infra/kafka/topics.txt    # topics declarados (uno por línea)
 services/injector/        # publica las transacciones en transactions.raw
 services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
 services/detector/        # reglas AML sobre transactions.enriched; publica detections.raw (ver services/detector/README.md)
-services/persister/       # registro en MongoDB de transacciones enriquecidas y detecciones (ver services/persister/README.md)
+services/alert-engine/    # alertas priorizadas por detección y casos (tickets) por correlación (ver services/alert-engine/README.md)
+services/persister/       # registro en MongoDB de transacciones, detecciones, alertas y casos (ver services/persister/README.md)
 services/gui/             # interfaz gráfica (Streamlit): detecciones, cuentas y red de transferencias
 services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
 samples/                  # recortes ligeros del dataset (ver source/README.md §9)
@@ -46,12 +50,12 @@ source/                   # preparación y europeización del dataset completo (
 ## Arranque
 
 ```bash
-docker compose up -d                          # todo salvo el inyector: kafka, topics, UIs, mongo + seed, enricher, neo4j + seed, graph-loader, detector, persister, gui
+docker compose up -d                          # todo salvo el inyector: kafka, topics, UIs, mongo + seed, enricher, neo4j + seed, graph-loader, detector, alert-engine, persister, gui
 docker compose --profile inject up injector   # lanza el inyector con la config de .env
 ```
 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
-- Mongo Express: <http://localhost:8081> (base `aml`; colecciones `enrichment`, `transactions` y `detections`).
+- Mongo Express: <http://localhost:8081> (base `aml`; colecciones `enrichment`, `transactions`, `detections`, `alerts` y `cases`).
 - Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
 - Interfaz gráfica: <http://localhost:8501> (ver [services/gui/README.md](services/gui/README.md)).
 - Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
@@ -67,10 +71,12 @@ Se declaran en [infra/kafka/topics.txt](infra/kafka/topics.txt) y los crea el se
 | `transactions.enriched` | 6 | `nameOrig` | enricher | Transacción original + bloque `enrichment` |
 | `transactions.enriched.dlq` | 1 | `nameOrig` | enricher | Eventos que no se pudieron enriquecer (retención 30 días) |
 | `detections.raw` | 6 | `account` | detector | Detecciones `detection.v1` (ver [services/detector/README.md](services/detector/README.md)) |
+| `alerts` | 6 | `account` | alert-engine | Alertas `alert.v1`: una por detección, con prioridad y factores de riesgo |
+| `cases` | 6 | `case_id` | alert-engine | Casos `case.v1` (instantáneas versionadas). **Compactado**: es el changelog del que el motor reconstruye su estado |
 
-Convención propuesta para los siguientes: `features.account`, `alerts`, `alerts.dlq`.
+Convención propuesta para los siguientes: `features.account`, `alerts.dlq`.
 
-Los topics retienen 7 días (30 la DLQ): son transporte, no almacenamiento. Lo que debe conservarse se vuelca a MongoDB (ver [Persistencia](#persistencia-mongodb)).
+Los topics retienen 7 días (30 la DLQ): son transporte, no almacenamiento. Lo que debe conservarse se vuelca a MongoDB (ver [Persistencia](#persistencia-mongodb)). La excepción es `cases`, que conserva indefinidamente la última versión de cada caso porque de ella depende el estado del motor de alertas.
 
 ## Persistencia (MongoDB)
 
@@ -81,17 +87,26 @@ Base `aml`. Cada colección tiene un único escritor:
 | `enrichment` | `mongo-seed` (batch) | Inventario de enriquecimiento por transacción, leído por el enricher | `transaction_id` | Dato de referencia (entrada) |
 | `transactions` | `persister` (streaming) | Evento `transaction.enriched.v1` íntegro, tal como circuló | `transaction_id` | Registro (salida), inmutable |
 | `detections` | `persister` (streaming) | Evento `detection.v1` íntegro | `detection_id` | Registro (salida), inmutable |
-| `alerts` | `persister` (futuro) | Alertas del Alert Engine | `alert_id` | Registro (salida), inmutable |
+| `alerts` | `persister` (streaming) | Evento `alert.v1` íntegro | `alert_id` | Registro (salida), inmutable |
+| `cases` | `persister` (streaming) | Última versión de cada caso `case.v1`: fundamento, cronología, prioridad | `case_id` | Entidad versionada: prevalece la versión más alta |
 
-Reparto con Neo4j: MongoDB conserva los **eventos** como registro de auditoría (qué vio y qué emitió el sistema, con su procedencia en Kafka); Neo4j es una **proyección** de las mismas transacciones optimizada para recorrer relaciones entre cuentas, y se puede reconstruir desde MongoDB. Las fechas de primer nivel (`timestamp`, `enriched_at`, `detected_at`) se guardan como fecha BSON en UTC y cada documento lleva `_meta` con `topic`, `partition`, `offset`, `schema` y `persisted_at`.
+Reparto con Neo4j: MongoDB conserva los **eventos** como registro de auditoría (qué vio y qué emitió el sistema, con su procedencia en Kafka); Neo4j es una **proyección** de las mismas transacciones, alertas y casos optimizada para recorrer relaciones entre cuentas, y se puede reconstruir desde MongoDB. La cronología completa de un caso (lista de alertas con su descripción) solo está en MongoDB: Neo4j no admite listas de mapas como propiedad y la sustituye por las relaciones `(:Case)-[:INCLUDES]->(:Alert)`. Las fechas de primer nivel se guardan como fecha BSON en UTC y cada documento lleva `_meta` con `topic`, `partition`, `offset`, `schema` y `persisted_at`.
 
-La escritura es at-least-once con inserción única por `_id` (`$setOnInsert`): reprocesar un topic no duplica ni altera registros. Esquema completo, índices y operación en [services/persister/README.md](services/persister/README.md).
+La escritura es at-least-once e idempotente: los registros se insertan una sola vez por `_id` (`$setOnInsert`) y los casos solo se sustituyen por una versión mayor, de modo que reprocesar un topic no duplica ni hace retroceder nada. Esquema completo, índices y operación en [services/persister/README.md](services/persister/README.md).
 
 ```js
-// Mongo Express o mongosh: detecciones de una cuenta, y su transacción de disparo
-db.detections.find({ account: "IT9698430201877036534789729" }).sort({ detected_at: -1 })
-db.transactions.findOne({ _id: "tx_0000076666" })
+// Mongo Express o mongosh: cola de trabajo del analista, el ticket completo y sus piezas
+db.cases.find({ status: "escalated" }).sort({ risk_score: -1, updated_at: -1 })
+db.cases.findOne({ _id: "case_f480ad892fd6" }, { summary: 1, rationale: 1, recommended_action: 1 })
+db.alerts.find({ case_id: "case_f480ad892fd6" }).sort({ occurred_at: 1 })
+db.transactions.findOne({ _id: "tx_0000002584" })
 ```
+
+## Motor de alertas
+
+Cada detección se convierte en una **alerta** con fase del ciclo de blanqueo, factores de riesgo explicados, puntuación y prioridad, y las alertas de una misma cuenta se correlacionan en un **caso**: el ticket que revisa el analista, con el fundamento redactado, la cronología y la acción recomendada. La prioridad del caso crece cuando la cuenta activa tipologías distintas (colocación, estratificación, integración), que es la señal que mejor separa el blanqueo de la operativa normal en este conjunto. Diseño, esquemas, validación y limitaciones en [services/alert-engine/README.md](services/alert-engine/README.md).
+
+> **Reproducción acelerada y reglas con ventana.** Los modos `rate` y `accelerated` del inyector reescriben `timestamp` comprimiendo el tiempo, y el detector y el motor de alertas miden sus ventanas sobre ese campo. En esos modos las ventanas (48 h, 72 h, 30 días) abarcan mucho más tráfico del dataset del que abarcarían en tiempo real y el número de detecciones y la agrupación en casos difieren de los valores de referencia, que se calculan con las fechas originales. Solo `realtime` reproduce esos valores.
 
 ## Injector
 
@@ -237,9 +252,9 @@ At-least-once: lee lotes (`BATCH_SIZE`, por defecto 500), hace una sola consulta
 
 ## Grafo (Neo4j)
 
-Base sobre la que trabajará el detector de tipologías. Modelo híbrido: `(:Account)-[:SENT]->(:Transaction)-[:TO]->(:Account)` con todos los atributos de la transacción y el enriquecimiento, más la arista agregada `(:Account)-[:TRANSFERRED_TO {count, total_amount, first_at, last_at}]->(:Account)` para caminos y ciclos; geografía en `(:Account)-[:LOCATED_IN]->(:City)-[:IN_COUNTRY]->(:Country)`. Neo4j 5.26 con APOC y Graph Data Science.
+Base sobre la que trabajará el detector de tipologías. Modelo híbrido: `(:Account)-[:SENT]->(:Transaction)-[:TO]->(:Account)` con todos los atributos de la transacción y el enriquecimiento, más la arista agregada `(:Account)-[:TRANSFERRED_TO {count, total_amount, first_at, last_at}]->(:Account)` para caminos y ciclos; geografía en `(:Account)-[:LOCATED_IN]->(:City)-[:IN_COUNTRY]->(:Country)`; y la capa de investigación `(:Case)-[:INCLUDES]->(:Alert)-[:TRIGGERED_BY]->(:Transaction)`, con `(:Alert)-[:ON_ACCOUNT]->(:Account)` y `(:Case)-[:CONCERNS]->(:Account)`. Neo4j 5.26 con APOC y Graph Data Science.
 
-Se alimenta en **streaming**: `graph-loader` consume `transactions.enriched` y aplica un upsert idempotente por lotes (at-least-once sin duplicados ni agregados inflados, ~1.000 ev/s). El job `neo4j-seed` carga los datos de referencia (cuentas y geografía del directorio) y, opcionalmente, recortes en batch para desarrollo offline (`GRAPH_SAMPLES`).
+Se alimenta en **streaming**: `graph-loader` consume `transactions.enriched`, `alerts` y `cases` y aplica un upsert idempotente por lotes (at-least-once sin duplicados ni agregados inflados, ~1.000 ev/s). El job `neo4j-seed` carga los datos de referencia (cuentas y geografía del directorio) y, opcionalmente, recortes en batch para desarrollo offline (`GRAPH_SAMPLES`).
 
 Modelo, decisiones, proceso de carga y consultas por tipología: [services/graph/README.md](services/graph/README.md).
 

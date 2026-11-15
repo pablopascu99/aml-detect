@@ -14,8 +14,10 @@ flowchart LR
     K[[detections.raw]] --> G[gui]
     N[(Neo4j)] --> G
     G --> U[Navegador :8501]
-    A[[alerts]] -.->|futuro: Alert Engine| G
+    M[(MongoDB<br/>aml.alerts / aml.cases)] -.->|pendiente| G
 ```
+
+El `alert-engine` ya publica alertas y casos (tickets) y el `persister` los guarda en MongoDB (ver [services/alert-engine/README.md](../alert-engine/README.md)). La interfaz todavía no los muestra: sigue presentando las detecciones del detector. La siguiente iteración es una cola de casos ordenada por prioridad, con el fundamento, la cronología y la acción recomendada de cada uno.
 
 ## Uso
 
@@ -45,7 +47,7 @@ python -m pytest tests
 | `GUI_DEMO` | `false` | `true` = datos simulados desde `samples/` |
 | `GUI_DEMO_SAMPLE` | `laundering_cases` | Recorte usado en modo demo |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Broker |
-| `DETECTIONS_TOPIC` | `detections.raw` | Topic de detecciones (cambiar a `alerts` cuando exista el Alert Engine) |
+| `DETECTIONS_TOPIC` | `detections.raw` | Topic de detecciones (formato `detection.v1`; no admite `alerts`, que tiene otro esquema) |
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `bolt://neo4j:7687` / `neo4j` / `aml-detect` | Conexión al grafo |
 | `GUI_MAX_MESSAGES` | `20000` | Máximo de mensajes leídos de Kafka por recarga |
 | `GUI_CACHE_SECONDS` | `10` | Vigencia de los datos antes de volver a leer |

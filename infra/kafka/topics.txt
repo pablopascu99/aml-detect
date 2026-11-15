@@ -7,3 +7,6 @@ transactions.raw 6 retention.ms=604800000 cleanup.policy=delete
 transactions.enriched 6 retention.ms=604800000 cleanup.policy=delete
 transactions.enriched.dlq 1 retention.ms=2592000000 cleanup.policy=delete
 detections.raw 6 retention.ms=604800000 cleanup.policy=delete
+alerts 6 retention.ms=604800000 cleanup.policy=delete
+# Changelog de casos: compactado, conserva la ultima instantanea de cada case_id (estado del alert-engine)
+cases 6 cleanup.policy=compact min.compaction.lag.ms=86400000
