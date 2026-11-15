@@ -52,6 +52,6 @@ python -m pytest tests
 
 ## Limitaciones
 
-- Lee el topic completo desde el inicio en cada recarga (con caché de 10 s). Es válido para el volumen del prototipo; con más datos haría falta persistir las alertas (por ejemplo en MongoDB).
+- Lee el topic completo desde el inicio en cada recarga (con caché de 10 s). Es válido para el volumen del prototipo, y además solo ve lo que Kafka retiene (7 días). Las detecciones ya se persisten en MongoDB (`aml.detections`, ver [services/persister/README.md](../persister/README.md)); el siguiente paso es que la interfaz las lea de ahí.
 - Sin autenticación: es una herramienta de desarrollo local.
-- El formato esperado es `detection.v1` (ver `services/detector/README.md` en la rama `feature-detector-integration`).
+- El formato esperado es `detection.v1` (ver [services/detector/README.md](../detector/README.md)).

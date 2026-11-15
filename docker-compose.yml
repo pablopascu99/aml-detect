@@ -319,6 +319,28 @@ services:
     networks:
       - aml-net
 
+  # Registro persistente en MongoDB: transacciones enriquecidas y detecciones (inserción única por _id)
+  persister:
+    build: ./services/persister
+    image: aml-detect/persister:local
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # topic=colección, separados por comas (las colecciones válidas se declaran en persister/documents.py)
+      PERSIST_ROUTES: ${PERSIST_ROUTES:-transactions.enriched=transactions,detections.raw=detections}
+      CONSUMER_GROUP: persister
+      BATCH_SIZE: ${PERSISTER_BATCH_SIZE:-500}
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: ${MONGO_DB:-aml}
+      LOG_EVERY: ${LOG_EVERY:-1000}
+    restart: unless-stopped
+    networks:
+      - aml-net
+
 volumes:
   kafka-data:
   mongo-data:

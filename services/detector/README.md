@@ -12,6 +12,7 @@ flowchart LR
     D --> R3[layering]
     R1 & R2 & R3 --> E[[detections.raw]]
     E --> G[gui]
+    E --> P[persister] --> M[(MongoDB aml.detections)]
 ```
 
 ## Diseño
@@ -92,6 +93,10 @@ corresponde a su fiabilidad, según se indica en su apartado.
 El evento se publica con clave `account`, de forma que todas las detecciones de
 una misma cuenta queden en la misma partición y lleguen ordenadas al motor de
 alertas y a la interfaz.
+
+Como `detection_id` es determinista (hash de `transaction_id` y `rule`), el
+registro en MongoDB que mantiene el servicio `persister` usa ese identificador
+como `_id`: reprocesar el flujo no duplica detecciones persistidas.
 
 ## Evaluación
 
@@ -325,7 +330,7 @@ El servicio ejecuta periódicamente una purga que elimina las cuentas cuya últi
 
 Tiempo del evento frente a reloj del servicio: la ventana se calcula sobre la marca temporal que viaja en el evento y no sobre la hora del servidor. La diferencia es relevante porque el inyector admite reproducción acelerada: con el reloj del servicio, una ventana de 48 horas del conjunto de datos transcurriría en segundos reales y no llegaría a cerrarse nunca. Tomando el tiempo del evento, la regla produce el mismo resultado en los tres modos de reproducción. El orden de llegada importa por el mismo motivo: la regla solo es correcta si las operaciones de una misma cuenta llegan ordenadas, lo que el particionado por nameOrig garantiza a lo largo de toda la cadena.
 
-Pérdida de estado ante un reinicio: a diferencia de la regla de integración, que se resuelve con la transacción en curso, esta depende de un estado que reside únicamente en memoria. Si el servicio se reinicia, las ventanas se vacían y durante las 48 horas siguientes la regla detectará de menos, al no recordar las transferencias anteriores a la interrupción. Las detecciones ya emitidas no se ven afectadas, puesto que residen en el topic de salida.
+Pérdida de estado ante un reinicio: a diferencia de la regla de integración, que se resuelve con la transacción en curso, esta depende de un estado que reside únicamente en memoria. Si el servicio se reinicia, las ventanas se vacían y durante las 48 horas siguientes la regla detectará de menos, al no recordar las transferencias anteriores a la interrupción. Las detecciones ya emitidas no se ven afectadas, puesto que residen en el topic de salida y el servicio `persister` las conserva en MongoDB (`aml.detections`).
 
 Resolverlo exigiría persistir el estado en un almacén externo o reconstruirlo al arrancar reprocesando la ventana desde el topic de entrada. Ambas opciones son viables, ya que el consumidor podría retroceder su posición de lectura, pero introducen una dependencia adicional o un tiempo de arranque proporcional al volumen de la ventana. Se ha optado por asumir la limitación, dado que en el entorno experimental los reinicios son controlados y la pérdida es temporal y acotada.
 
