@@ -1,6 +1,6 @@
 # aml-detect
 
-Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI), el inyector de transacciones en streaming, el motor de enriquecimiento y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
+Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI, Neo4j), el inyector de transacciones en streaming, el motor de enriquecimiento, el grafo, el detector de tipologías, el registro persistente en MongoDB, la interfaz gráfica y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
 
 ```mermaid
 flowchart LR
@@ -13,22 +13,30 @@ flowchart LR
     E -->|no encontrado / inválido| DLQ[[transactions.enriched.dlq]]
     SE -->|neo4j-seed: cuentas y geografía| G[(Neo4j<br/>grafo de cuentas y transacciones)]
     T2 -->|graph-loader| G
-    G -.-> D[detector]
-    T2 -.->|futuro| D
-    D -.-> A[[alerts]]
+    T2 --> D[detector]
+    D --> DR[[detections.raw]]
+    D -.->|futuro: Alert Engine| A[[alerts]]
+    T2 -->|persister| MR[(MongoDB<br/>aml.transactions<br/>aml.detections)]
+    DR -->|persister| MR
+    A -.->|futuro| MR
+    DR --> GUI[gui :8501]
+    G --> GUI
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
     MUI[Mongo Express :8081] --- M
+    MUI --- MR
     NB[Neo4j Browser :7474] --- G
 ```
 
 ## Estructura
 
 ```text
-docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, injector
+docker-compose.yml        # Kafka (KRaft), topics, Kafbat UI, MongoDB, Mongo Express, seed, enricher, Neo4j, neo4j-seed, graph-loader, detector, persister, gui, injector
 .env.example              # parámetros de los servicios
 infra/kafka/topics.txt    # topics declarados (uno por línea)
 services/injector/        # publica las transacciones en transactions.raw
 services/enricher/        # consume transactions.raw, enriquece desde MongoDB y publica en transactions.enriched
+services/detector/        # reglas AML sobre transactions.enriched; publica detections.raw (ver services/detector/README.md)
+services/persister/       # registro en MongoDB de transacciones enriquecidas y detecciones (ver services/persister/README.md)
 services/gui/             # interfaz gráfica (Streamlit): detecciones, cuentas y red de transferencias
 services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
 samples/                  # recortes ligeros del dataset (ver source/README.md §9)
@@ -38,12 +46,12 @@ source/                   # preparación y europeización del dataset completo (
 ## Arranque
 
 ```bash
-docker compose up -d                          # kafka + topics + kafka-ui + mongo + mongo-ui + mongo-seed + enricher + neo4j + neo4j-seed + graph-loader
+docker compose up -d                          # todo salvo el inyector: kafka, topics, UIs, mongo + seed, enricher, neo4j + seed, graph-loader, detector, persister, gui
 docker compose --profile inject up injector   # lanza el inyector con la config de .env
 ```
 
 - Kafbat UI: <http://localhost:8080> (cluster `aml-local`).
-- Mongo Express: <http://localhost:8081> (base `aml`, colección `enrichment`).
+- Mongo Express: <http://localhost:8081> (base `aml`; colecciones `enrichment`, `transactions` y `detections`).
 - Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
 - Interfaz gráfica: <http://localhost:8501> (ver [services/gui/README.md](services/gui/README.md)).
 - Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
@@ -58,8 +66,32 @@ Se declaran en [infra/kafka/topics.txt](infra/kafka/topics.txt) y los crea el se
 | `transactions.raw` | 6 | `nameOrig` | injector | Transacciones tal como llegan, sin enriquecer |
 | `transactions.enriched` | 6 | `nameOrig` | enricher | Transacción original + bloque `enrichment` |
 | `transactions.enriched.dlq` | 1 | `nameOrig` | enricher | Eventos que no se pudieron enriquecer (retención 30 días) |
+| `detections.raw` | 6 | `account` | detector | Detecciones `detection.v1` (ver [services/detector/README.md](services/detector/README.md)) |
 
 Convención propuesta para los siguientes: `features.account`, `alerts`, `alerts.dlq`.
+
+Los topics retienen 7 días (30 la DLQ): son transporte, no almacenamiento. Lo que debe conservarse se vuelca a MongoDB (ver [Persistencia](#persistencia-mongodb)).
+
+## Persistencia (MongoDB)
+
+Base `aml`. Cada colección tiene un único escritor:
+
+| Colección | Escritor | Contenido | `_id` | Naturaleza |
+|---|---|---|---|---|
+| `enrichment` | `mongo-seed` (batch) | Inventario de enriquecimiento por transacción, leído por el enricher | `transaction_id` | Dato de referencia (entrada) |
+| `transactions` | `persister` (streaming) | Evento `transaction.enriched.v1` íntegro, tal como circuló | `transaction_id` | Registro (salida), inmutable |
+| `detections` | `persister` (streaming) | Evento `detection.v1` íntegro | `detection_id` | Registro (salida), inmutable |
+| `alerts` | `persister` (futuro) | Alertas del Alert Engine | `alert_id` | Registro (salida), inmutable |
+
+Reparto con Neo4j: MongoDB conserva los **eventos** como registro de auditoría (qué vio y qué emitió el sistema, con su procedencia en Kafka); Neo4j es una **proyección** de las mismas transacciones optimizada para recorrer relaciones entre cuentas, y se puede reconstruir desde MongoDB. Las fechas de primer nivel (`timestamp`, `enriched_at`, `detected_at`) se guardan como fecha BSON en UTC y cada documento lleva `_meta` con `topic`, `partition`, `offset`, `schema` y `persisted_at`.
+
+La escritura es at-least-once con inserción única por `_id` (`$setOnInsert`): reprocesar un topic no duplica ni altera registros. Esquema completo, índices y operación en [services/persister/README.md](services/persister/README.md).
+
+```js
+// Mongo Express o mongosh: detecciones de una cuenta, y su transacción de disparo
+db.detections.find({ account: "IT9698430201877036534789729" }).sort({ detected_at: -1 })
+db.transactions.findOne({ _id: "tx_0000076666" })
+```
 
 ## Injector
 
