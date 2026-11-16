@@ -225,8 +225,8 @@ def page_sistema(det):
         st.markdown(f"**{key}:** {value}")
     st.markdown(f"**Detecciones leídas:** {len(det)}")
     st.divider()
-    st.caption("Las alertas correlacionadas (Alert Engine) aparecerán aquí cuando el servicio esté disponible; "
-               "hasta entonces la interfaz muestra las detecciones tal como las publica el detector.")
+    st.caption("El alert-engine ya genera alertas y casos (MongoDB: aml.alerts / aml.cases); esta interfaz "
+               "todavía muestra las detecciones tal como las publica el detector.")
 
 
 # ------------------------------------------------------------------ navegación

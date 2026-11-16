@@ -245,6 +245,9 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       INPUT_TOPIC: ${ENRICHED_TOPIC:-transactions.enriched}
+      # Alertas y casos del alert-engine como nodos Alert / Case (vacío = no cargarlos)
+      ALERTS_TOPIC: ${ALERTS_TOPIC:-alerts}
+      CASES_TOPIC: ${CASES_TOPIC:-cases}
       CONSUMER_GROUP: graph-loader
       BATCH_SIZE: ${GRAPH_LOADER_BATCH_SIZE:-200}
       NEO4J_URI: bolt://neo4j:7687
@@ -319,7 +322,28 @@ services:
     networks:
       - aml-net
 
-  # Registro persistente en MongoDB: transacciones enriquecidas y detecciones (inserción única por _id)
+  # Motor de alertas: consume detections.raw, publica alerts (una por detección) y cases (correlación por cuenta)
+  alert-engine:
+    build: ./services/alert-engine
+    image: aml-detect/alert-engine:local
+    container_name: aml-alert-engine
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      INPUT_TOPIC: ${DETECTIONS_TOPIC:-detections.raw}
+      ALERTS_TOPIC: ${ALERTS_TOPIC:-alerts}
+      CASES_TOPIC: ${CASES_TOPIC:-cases}
+      CONSUMER_GROUP: alert-engine
+      # Días (tiempo del evento) sin actividad tras los que una alerta nueva abre otro caso
+      CASE_WINDOW_DAYS: ${CASE_WINDOW_DAYS:-30}
+      LOG_EVERY: ${ALERT_ENGINE_LOG_EVERY:-100}
+    restart: unless-stopped
+    networks:
+      - aml-net
+
+  # Registro persistente en MongoDB: transacciones, detecciones, alertas (inmutables) y casos (versionados)
   persister:
     build: ./services/persister
     image: aml-detect/persister:local
@@ -331,7 +355,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       # topic=colección, separados por comas (las colecciones válidas se declaran en persister/documents.py)
-      PERSIST_ROUTES: ${PERSIST_ROUTES:-transactions.enriched=transactions,detections.raw=detections}
+      PERSIST_ROUTES: ${PERSIST_ROUTES:-transactions.enriched=transactions,detections.raw=detections,alerts=alerts,cases=cases}
       CONSUMER_GROUP: persister
       BATCH_SIZE: ${PERSISTER_BATCH_SIZE:-500}
       MONGO_URI: mongodb://mongo:27017

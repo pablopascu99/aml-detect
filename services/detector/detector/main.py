@@ -21,6 +21,31 @@ def _detection_id(transaction_id, rule):
     return "det_" + hashlib.sha256(semilla).hexdigest()[:12]
 
 
+def _contexto(evento):
+    """Contexto de la transaccion que disparo la deteccion.
+
+    Viaja junto a la evidencia para que el motor de alertas pueda valorar el
+    riesgo sin volver a consultar el flujo ni el enriquecimiento. Describe solo
+    la operacion de disparo: en las reglas con estado, las anteriores de la
+    ventana no se reflejan aqui.
+    """
+    enriquecimiento = evento.get("enrichment") or {}
+    contraparte = enriquecimiento.get("counterparty") or {}
+    riesgo = enriquecimiento.get("risk_indicators") or {}
+    ubicacion = enriquecimiento.get("location") or {}
+    return {
+        "transaction_timestamp": evento.get("timestamp"),
+        "type": evento.get("type"),
+        "nameDest": evento.get("nameDest"),
+        "country": ubicacion.get("country"),
+        "counterparty_country": contraparte.get("country"),
+        "counterparty_is_eu": contraparte.get("is_eu"),
+        "counterparty_is_high_risk": contraparte.get("is_high_risk_third_country"),
+        "is_cross_border": enriquecimiento.get("is_cross_border"),
+        "customer_risk_score": riesgo.get("customer_risk_score"),
+    }
+
+
 class Detector:
     def __init__(self, settings):
         self.settings = settings
@@ -84,6 +109,7 @@ class Detector:
                 "account": cuenta,
                 "detected_at": ahora,
                 **resultado,
+                "context": _contexto(evento),
             }
             self._publicar(cuenta, deteccion)
             self.detecciones += 1

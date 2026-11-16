@@ -70,3 +70,62 @@ def event_to_row(event, source_tz="Europe/Madrid"):
         "dest_kind": "merchant" if merchant else "customer",
         "props": {k: v for k, v in props.items() if v is not None},
     }
+
+
+def alert_to_row(alert):
+    """alert.v1 -> parametros de schema.UPSERT_ALERTS (solo propiedades escalares o listas simples)."""
+    props = {
+        "detection_id": alert.get("detection_id"),
+        "typology": alert.get("typology"),
+        "aml_stage": alert.get("aml_stage"),
+        "rule": alert.get("rule"),
+        "severity": alert.get("severity"),
+        "risk_score": alert.get("risk_score"),
+        "priority": alert.get("priority"),
+        "risk_factors": [f.get("factor") for f in alert.get("risk_factors") or []],
+        "amount": alert.get("amount"),
+        "case_id": alert.get("case_id"),
+    }
+    return {
+        "alert_id": alert["alert_id"],
+        "account": alert["account"],
+        "transaction_id": alert.get("transaction_id"),
+        "case_id": alert.get("case_id"),
+        "occurred_at": alert["occurred_at"],
+        "created_at": alert["created_at"],
+        "props": {k: v for k, v in props.items() if v is not None},
+    }
+
+
+def case_to_row(case):
+    """case.v1 -> parametros de schema.UPSERT_CASES.
+
+    La cronologia (`alerts`) y los factores con detalle son listas de mapas, que Neo4j no
+    admite como propiedad; quedan en MongoDB. En el grafo el caso enlaza con sus alertas.
+    """
+    props = {
+        "version": case.get("version"),
+        "account": case.get("account"),
+        "status": case.get("status"),
+        "priority": case.get("priority"),
+        "risk_score": case.get("risk_score"),
+        "alert_count": case.get("alert_count"),
+        "typologies": case.get("typologies"),
+        "aml_stages": case.get("aml_stages"),
+        "amount_flagged": case.get("amount_flagged"),
+        "risk_factors": sorted({f.get("factor") for f in case.get("risk_factors") or []}),
+        "summary": case.get("summary"),
+        "rationale": case.get("rationale"),
+        "recommended_action": case.get("recommended_action"),
+    }
+    return {
+        "case_id": case["case_id"],
+        "version": case["version"],
+        "account": case["account"],
+        "alert_ids": case.get("alert_ids") or [],
+        "opened_at": case["opened_at"],
+        "updated_at": case["updated_at"],
+        "first_activity_at": case["first_activity_at"],
+        "last_activity_at": case["last_activity_at"],
+        "props": {k: v for k, v in props.items() if v is not None},
+    }

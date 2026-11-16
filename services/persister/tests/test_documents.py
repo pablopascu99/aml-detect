@@ -31,6 +31,16 @@ def test_transaction_dates_are_normalised_to_utc():
     assert doc["enriched_at"] == "bad"  # lo no interpretable se conserva tal cual
 
 
+def test_alert_and_case_specs():
+    alert = to_document(COLLECTIONS["alerts"], {"alert_id": "alt_1", "occurred_at": "2026-10-01T10:00:00Z"}, META)
+    assert alert["_id"] == "alt_1" and alert["occurred_at"].tzinfo == timezone.utc
+    assert COLLECTIONS["alerts"].version_field is None  # registro inmutable
+    case = to_document(COLLECTIONS["cases"], {"case_id": "case_1", "version": 3,
+                                              "last_activity_at": "2026-10-01T10:00:00+00:00"}, META)
+    assert case["_id"] == "case_1" and case["version"] == 3
+    assert COLLECTIONS["cases"].version_field == "version"  # la versión más alta prevalece
+
+
 def test_missing_key_is_invalid():
     with pytest.raises(InvalidEvent):
         to_document(COLLECTIONS["transactions"], {"amount": 1}, META)

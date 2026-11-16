@@ -79,7 +79,11 @@ class Persister:
 
     def _write(self, grouped):
         for collection, documents in grouped.items():
-            inserted, duplicates = self.store.insert_new(collection, documents)
+            spec = COLLECTIONS[collection]
+            if spec.version_field:
+                inserted, duplicates = self.store.upsert_latest(collection, documents, spec.version_field)
+            else:
+                inserted, duplicates = self.store.insert_new(collection, documents)
             self.inserted[collection] += inserted
             self.duplicates[collection] += duplicates
 

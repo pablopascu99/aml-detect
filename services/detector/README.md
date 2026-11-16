@@ -12,6 +12,7 @@ flowchart LR
     D --> R3[layering]
     R1 & R2 & R3 --> E[[detections.raw]]
     E --> G[gui]
+    E --> AE[alert-engine] --> AL[[alerts / cases]]
     E --> P[persister] --> M[(MongoDB aml.detections)]
 ```
 
@@ -70,6 +71,17 @@ correspondiente.
     "merchant_category": "Property Investment",
     "merchant_risk_level": "medium",
     "threshold": 10000
+  },
+  "context": {
+    "transaction_timestamp": "2026-10-25T13:59:58.120+00:00",
+    "type": "SEPA_CT",
+    "nameDest": "AT536678856744393248",
+    "country": "ES",
+    "counterparty_country": "AT",
+    "counterparty_is_eu": true,
+    "counterparty_is_high_risk": false,
+    "is_cross_border": true,
+    "customer_risk_score": 83.4
   }
 }
 ```
@@ -87,12 +99,22 @@ ventana completa, que es la magnitud relevante para quien revise la alerta: en
 una detección de este tipo el campo `amount` recoge únicamente la operación que
 cerró el patrón y por sí solo no transmite el alcance de lo señalado.
 
+El bloque `context`, común a todas las reglas, describe la transacción que
+disparó la detección: su marca temporal (tiempo del evento), el tipo, el destino
+y los datos del enriquecimiento relevantes para valorar el riesgo. Lo consume el
+`alert-engine` para puntuar la alerta y fechar el caso sin volver a consultar el
+flujo ni el enriquecimiento (ver
+[services/alert-engine/README.md](../alert-engine/README.md)). En las reglas con
+estado solo refleja la operación de cierre, no las anteriores de la ventana. Es un
+campo añadido, opcional para los consumidores, por lo que el esquema se mantiene
+en `v1`.
+
 El campo `severity` tampoco es fijo: cada regla emite con la gravedad que
 corresponde a su fiabilidad, según se indica en su apartado.
 
 El evento se publica con clave `account`, de forma que todas las detecciones de
 una misma cuenta queden en la misma partición y lleguen ordenadas al motor de
-alertas y a la interfaz.
+alertas (`alert-engine`) y a la interfaz.
 
 Como `detection_id` es determinista (hash de `transaction_id` y `rule`), el
 registro en MongoDB que mantiene el servicio `persister` usa ese identificador

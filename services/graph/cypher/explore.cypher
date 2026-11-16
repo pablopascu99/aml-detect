@@ -53,3 +53,18 @@ RETURN p LIMIT 150;
 MATCH p = (:Account)-[:SENT]->(t:Transaction)-[:TO]->(:Account)
 WHERE t.timestamp > datetime() - duration('PT5M')
 RETURN p ORDER BY t.timestamp DESC LIMIT 100;
+
+// ---------------------------------------------------------------- Investigación (alert-engine)
+
+// 12. Un caso escalado completo: alertas, transacciones de disparo y cuenta investigada
+MATCH (c:Case {status: 'escalated'})
+WITH c ORDER BY c.risk_score DESC, c.alert_count DESC LIMIT 1
+MATCH p = (c)-[:INCLUDES]->(:Alert)-[:TRIGGERED_BY]->(:Transaction)-[:TO]->(:Account)
+OPTIONAL MATCH q = (c)-[:CONCERNS]->(:Account)
+RETURN p, q;
+
+// 13. Casos activos conectados por transferencias directas entre sus cuentas
+//     (candidatos a unirse en una misma investigación)
+MATCH (c1:Case)-[:CONCERNS]->(a1:Account)-[t:TRANSFERRED_TO]->(a2:Account)<-[:CONCERNS]-(c2:Case)
+WHERE c1 <> c2 AND c1.status IN ['open', 'escalated'] AND c2.status IN ['open', 'escalated']
+RETURN c1, a1, t, a2, c2 LIMIT 50;

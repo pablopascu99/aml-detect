@@ -1,4 +1,10 @@
-"""Consumidor de transactions.enriched que mantiene el grafo Neo4j al día (at-least-once, idempotente)."""
+"""Consumidor que mantiene el grafo Neo4j al día (at-least-once, idempotente).
+
+Topics:
+- transactions.enriched -> Account, Transaction, SENT/TO y agregados TRANSFERRED_TO
+- alerts                -> Alert, ON_ACCOUNT, TRIGGERED_BY (opcional, ALERTS_TOPIC vacío lo desactiva)
+- cases                 -> Case, CONCERNS, INCLUDES      (opcional, CASES_TOPIC vacío lo desactiva)
+"""
 import json
 import logging
 import os
@@ -11,7 +17,7 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
 from . import schema
-from .events import event_to_row
+from .events import alert_to_row, case_to_row, event_to_row
 from .seed import wait_for_neo4j
 
 
@@ -26,6 +32,8 @@ def _env(name, default):
 class GraphLoader:
     def __init__(self):
         self.topic = _env("INPUT_TOPIC", "transactions.enriched")
+        self.alerts_topic = os.getenv("ALERTS_TOPIC", "alerts")
+        self.cases_topic = os.getenv("CASES_TOPIC", "cases")
         self.batch_size = int(_env("BATCH_SIZE", 200))
         self.poll_timeout = float(_env("POLL_TIMEOUT_SECONDS", 1.0))
         self.log_every = int(_env("LOG_EVERY", 1000))
@@ -42,6 +50,14 @@ class GraphLoader:
             _env("NEO4J_URI", "bolt://localhost:7687"),
             auth=(_env("NEO4J_USER", "neo4j"), _env("NEO4J_PASSWORD", "aml-detect")),
         )
+        # Orden de aplicación dentro de cada lote: primero las transacciones, para que las
+        # alertas encuentren su Transaction, y después las alertas, para que los casos las enlacen
+        self.routes = [(self.topic, "transactions", lambda e: event_to_row(e, self.source_tz),
+                        schema.UPSERT_EVENTS)]
+        if self.alerts_topic:
+            self.routes.append((self.alerts_topic, "alerts", alert_to_row, schema.UPSERT_ALERTS))
+        if self.cases_topic:
+            self.routes.append((self.cases_topic, "cases", case_to_row, schema.UPSERT_CASES))
         self.stopping = False
         self.processed = 0
         self.created = 0
@@ -52,10 +68,13 @@ class GraphLoader:
         self.stopping = True
 
     def _rows(self, messages):
-        rows = []
+        """Agrupa los mensajes del lote por tipo, ya convertidos en parámetros Cypher."""
+        mappers = {topic: (kind, mapper) for topic, kind, mapper, _ in self.routes}
+        rows = {kind: [] for _, kind, _, _ in self.routes}
         for message in messages:
+            kind, mapper = mappers[message.topic()]
             try:
-                rows.append(event_to_row(json.loads(message.value()), self.source_tz))
+                rows[kind].append(mapper(json.loads(message.value())))
             except (ValueError, KeyError, TypeError) as error:
                 # Malformed events were already dead-lettered upstream; here we only log and move on
                 self.skipped += 1
@@ -64,7 +83,14 @@ class GraphLoader:
 
     def _write(self, rows):
         def work(tx):
-            return tx.run(schema.UPSERT_EVENTS, rows=rows).single()["created"]
+            created = 0
+            for _, kind, _, statement in self.routes:
+                if not rows[kind]:
+                    continue
+                record = tx.run(statement, rows=rows[kind]).single()
+                if kind == "transactions":
+                    created = record["created"]
+            return created
         with self.driver.session() as session:
             return session.execute_write(work)
 
@@ -73,8 +99,9 @@ class GraphLoader:
         with self.driver.session() as session:
             for statement in schema.CONSTRAINTS + schema.INDEXES:
                 session.run(statement).consume()
-        log.info("Consuming %s -> Neo4j (batch=%d)", self.topic, self.batch_size)
-        self.consumer.subscribe([self.topic])
+        topics = [topic for topic, _, _, _ in self.routes]
+        log.info("Consuming %s -> Neo4j (batch=%d)", ", ".join(topics), self.batch_size)
+        self.consumer.subscribe(topics)
         started = time.monotonic()
         last_logged = 0
         try:
@@ -89,11 +116,11 @@ class GraphLoader:
                 if not valid:
                     continue
                 rows = self._rows(valid)
-                if rows:
+                if any(rows.values()):
                     self.created += self._write(rows)
                 # At-least-once: commit only after Neo4j has committed the batch
                 self.consumer.commit(asynchronous=False)
-                self.processed += len(rows)
+                self.processed += sum(len(r) for r in rows.values())
                 if self.processed - last_logged >= self.log_every:
                     last_logged = self.processed
                     elapsed = time.monotonic() - started

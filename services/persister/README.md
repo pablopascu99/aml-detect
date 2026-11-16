@@ -1,15 +1,17 @@
 # persister
 
-Sumidero de Kafka hacia MongoDB. Convierte en registro persistente lo que el sistema produce: las transacciones enriquecidas y las detecciones (y, cuando exista el Alert Engine, las alertas). Cada topic se vuelca en su colección de la base `aml`, junto a la colección de referencia `enrichment`.
+Sumidero de Kafka hacia MongoDB. Convierte en registro persistente lo que el sistema produce: las transacciones enriquecidas, las detecciones, las alertas y los casos del motor de alertas. Cada topic se vuelca en su colección de la base `aml`, junto a la colección de referencia `enrichment`.
 
 ```mermaid
 flowchart LR
     T[[transactions.enriched]] --> P[persister]
     D[[detections.raw]] --> P
-    A[[alerts]] -.->|futuro| P
+    A[[alerts]] --> P
+    C[[cases]] --> P
     P --> MT[(aml.transactions)]
     P --> MD[(aml.detections)]
-    P -.-> MA[(aml.alerts)]
+    P --> MA[(aml.alerts)]
+    P --> MC[(aml.cases)]
 ```
 
 ## Por qué persistir en MongoDB
@@ -27,8 +29,19 @@ Se implementa como servicio independiente y no dentro del enricher o del detecto
 |---|---|---|---|---|
 | `transactions` | `transactions.enriched` | `transaction_id` | `timestamp`, `enriched_at` | `(nameOrig, timestamp)`, `(nameDest, timestamp)`, `timestamp` |
 | `detections` | `detections.raw` | `detection_id` | `detected_at` | `(account, detected_at)`, `(typology, detected_at)`, `detected_at`, `evidence.transaction_id` |
+| `alerts` | `alerts` | `alert_id` | `occurred_at`, `detected_at`, `created_at` | `(account, occurred_at)`, `case_id`, `(priority, created_at)`, `(typology, created_at)` |
+| `cases` | `cases` | `case_id` | `opened_at`, `updated_at`, `first_activity_at`, `last_activity_at` | `(account, last_activity_at)`, `(status, priority, updated_at)`, `alert_ids` |
 
-El documento es el evento íntegro (`transaction.enriched.v1` o `detection.v1`, ver el README raíz y [services/detector/README.md](../detector/README.md)) con tres cambios:
+Hay dos modos de escritura, que se declaran por colección en [persister/documents.py](persister/documents.py):
+
+| Modo | Colecciones | Comportamiento |
+|---|---|---|
+| Registro inmutable | `transactions`, `detections`, `alerts` | `$setOnInsert` por `_id`: se guarda la primera versión recibida y no se modifica nunca |
+| Entidad versionada (`version_field`) | `cases` | Cada mensaje es una instantánea completa del caso. Se sustituye la guardada solo si la versión entrante es mayor (`ReplaceOne` con filtro `version < entrante`); una versión igual o menor se cuenta como obsoleta |
+
+Un caso cambia cada vez que se le suma una alerta, así que no puede tratarse como registro inmutable; pero tampoco basta con sobrescribir, porque una reentrega o un reproceso harían retroceder el caso a una versión anterior. Comparar versiones hace la escritura idempotente e insensible al orden.
+
+El documento es el evento íntegro (`transaction.enriched.v1`, `detection.v1`, `alert.v1` o `case.v1`, ver el README raíz, [services/detector/README.md](../detector/README.md) y [services/alert-engine/README.md](../alert-engine/README.md)) con tres cambios:
 
 - `_id` es la clave natural del evento.
 - Las fechas de primer nivel se guardan como fecha BSON en UTC para poder filtrar por rango; las anidadas (`source.timestamp`, `evidence.primera_operacion`…) se mantienen como texto.
@@ -51,7 +64,7 @@ El documento es el evento íntegro (`transaction.enriched.v1` o `detection.v1`, 
 ## Garantías
 
 - **At-least-once.** Lee lotes (`BATCH_SIZE`), hace una escritura `bulk_write` por colección y lote, y solo entonces confirma el offset.
-- **Idempotente e inmutable.** Cada documento se inserta con `$setOnInsert` por `_id`: un mensaje reentregado no duplica ni modifica el registro, que conserva la primera versión recibida. Verificado reprocesando los topics completos tras una ingesta de `dev_week`: 42 116 mensajes, 0 inserciones, recuentos idénticos.
+- **Idempotente.** En los registros inmutables, un mensaje reentregado no duplica ni modifica nada. En los casos, una versión repetida o anterior no sobrescribe la guardada. Verificado reprocesando los topics completos tras una ingesta de `dev_week`: 42 116 mensajes, 0 inserciones, recuentos idénticos.
 - Un mensaje que no es JSON o no trae la clave se registra en el log y se salta (`skipped`); en `transactions.enriched` no debería ocurrir porque el enricher ya los desvía a su DLQ.
 - Al arrancar por primera vez (consumer group nuevo, `auto.offset.reset=earliest`) vuelca todo lo que aún retengan los topics.
 
@@ -59,16 +72,16 @@ El documento es el evento íntegro (`transaction.enriched.v1` o `detection.v1`, 
 
 | Variable | Por defecto | Significado |
 |---|---|---|
-| `PERSIST_ROUTES` | `transactions.enriched=transactions,detections.raw=detections` | Rutas `topic=colección` separadas por comas |
+| `PERSIST_ROUTES` | `transactions.enriched=transactions,detections.raw=detections,alerts=alerts,cases=cases` | Rutas `topic=colección` separadas por comas |
 | `CONSUMER_GROUP` | `persister` | Grupo de consumo |
 | `BATCH_SIZE` | `500` | Mensajes por lote (`PERSISTER_BATCH_SIZE` en `.env`) |
 | `MONGO_URI` / `MONGO_DB` | `mongodb://mongo:27017` / `aml` | Destino |
 | `LOG_EVERY` | `1000` | Frecuencia de registro de progreso |
 
-## Añadir las alertas (u otro topic)
+## Añadir otro topic
 
-1. Declarar la colección en [persister/documents.py](persister/documents.py) (`COLLECTIONS["alerts"] = CollectionSpec(id_field="alert_id", date_fields=(...), indexes=(...))`).
-2. Añadir la ruta: `PERSIST_ROUTES=...,alerts=alerts`.
+1. Declarar la colección en [persister/documents.py](persister/documents.py): `CollectionSpec(id_field=..., date_fields=(...), indexes=(...))`, con `version_field=...` si el topic publica instantáneas versionadas en lugar de registros.
+2. Añadir la ruta `topic=colección` a `PERSIST_ROUTES`.
 3. `docker compose up -d --build persister`.
 
 ## Operación
