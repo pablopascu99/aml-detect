@@ -5,7 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gui.config import Settings  # noqa: E402
-from gui.data import DemoSource, detections_frame, parse_detection  # noqa: E402
+from gui.data import DemoSource, cases_frame, demo_cases, detections_frame, parse_case, parse_detection  # noqa: E402
 
 SAMPLE = {
     "detection_id": "det_7f3a9c21", "typology": "integration", "severity": "high",
@@ -44,3 +44,33 @@ def test_demo_source_end_to_end(monkeypatch):
     account = det["account"].iloc[0]
     assert not demo.account_transactions(account).empty
     assert not demo.neighbours(account).empty
+
+
+def test_parse_case_and_latest_version_wins():
+    old = {"case_id": "case_1", "version": 1, "priority": "medium", "risk_score": 45, "alerts": []}
+    new = {"case_id": "case_1", "version": 3, "priority": "high", "risk_score": 70, "alerts": []}
+    other = {"case_id": "case_2", "version": 1, "priority": "critical", "risk_score": 90, "alerts": []}
+    frame = cases_frame([parse_case(json.dumps(x).encode()) for x in (old, new, other)] + [parse_case(b"x")])
+    assert len(frame) == 2
+    assert frame.iloc[0]["case_id"] == "case_2"  # más prioritario primero
+    assert int(frame[frame["case_id"] == "case_1"].iloc[0]["version"]) == 3
+
+
+def test_demo_cases_follow_scoring_rules():
+    det = detections_frame([parse_detection(SAMPLE)])
+    cases = demo_cases(det)
+    assert len(cases) == 1
+    row = cases.iloc[0]
+    assert row["priority"] == "high" and row["alert_count"] == 1 and row["status"] == "open"
+    assert demo_cases(detections_frame([])).empty
+
+
+def test_stateful_rules_use_accumulated_amount():
+    base = {"detection_id": "d1", "account": "ES1", "detected_at": "2026-10-17T14:00:00+00:00", "rule": "x",
+            "severity": "medium", "evidence": {"transaction_id": "t1", "amount": 9000.0, "importe_acumulado": 27000.0}}
+    structuring = parse_detection({**base, "typology": "structuring"})
+    layering = parse_detection({**base, "typology": "layering"})
+    integration = parse_detection({**base, "typology": "integration"})
+    assert structuring["amount"] == 27000.0 and structuring["tx_amount"] == 9000.0
+    assert layering["amount"] == 27000.0
+    assert integration["amount"] == 9000.0
