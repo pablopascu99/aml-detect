@@ -5,6 +5,7 @@ Interfaz gráfica de analista construida con Streamlit. Lee las detecciones del 
 | Sección | Contenido |
 |---|---|
 | Resumen | Indicadores, detecciones por tipología y evolución semanal, cuentas con más detecciones |
+| Casos | Cola de casos del alert-engine ordenada por prioridad; al seleccionar uno se ve el fundamento, la acción recomendada y la cronología de alertas |
 | Detecciones | Tabla filtrable (tipología, gravedad, fechas, cuenta); al seleccionar una fila se ve la evidencia y el contexto de la transacción |
 | Cuenta | Métricas de una cuenta, sus detecciones, red de transferencias (`TRANSFERRED_TO`) y transacciones |
 | Sistema | Origen de los datos y estado de las conexiones |
@@ -17,7 +18,9 @@ flowchart LR
     M[(MongoDB<br/>aml.alerts / aml.cases)] -.->|pendiente| G
 ```
 
-El `alert-engine` ya publica alertas y casos (tickets) y el `persister` los guarda en MongoDB (ver [services/alert-engine/README.md](../alert-engine/README.md)). La interfaz todavía no los muestra: sigue presentando las detecciones del detector. La siguiente iteración es una cola de casos ordenada por prioridad, con el fundamento, la cronología y la acción recomendada de cada uno.
+La sección **Casos** lee el topic `cases` (formato `case.v1`, compactado) y se queda con la versión más alta de cada caso. En modo demo los casos se simulan aplicando las mismas reglas de correlación y puntuación del alert-engine.
+
+**Importe mostrado:** en structuring y layering es el `importe_acumulado` de la ventana de la regla; en integration, el `amount` de la operación.
 
 ## Uso
 
@@ -47,6 +50,7 @@ python -m pytest tests
 | `GUI_DEMO` | `false` | `true` = datos simulados desde `samples/` |
 | `GUI_DEMO_SAMPLE` | `laundering_cases` | Recorte usado en modo demo |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Broker |
+| `CASES_TOPIC` | `cases` | Topic de casos (formato `case.v1`) |
 | `DETECTIONS_TOPIC` | `detections.raw` | Topic de detecciones (formato `detection.v1`; no admite `alerts`, que tiene otro esquema) |
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `bolt://neo4j:7687` / `neo4j` / `aml-detect` | Conexión al grafo |
 | `GUI_MAX_MESSAGES` | `20000` | Máximo de mensajes leídos de Kafka por recarga |
