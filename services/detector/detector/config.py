@@ -20,6 +20,7 @@ class Settings:
     client_id: str
     log_every: int
     poll_timeout: float
+    commit_every: int
     # --- Regla de integracion ---
     integration_enabled: bool
     integration_amount_threshold: float
@@ -49,6 +50,7 @@ class Settings:
             consumer_group=_env("CONSUMER_GROUP", "detector"),
             client_id=_env("CLIENT_ID", "aml-detector"),
             log_every=int(_env("LOG_EVERY", 1000)),
+            commit_every=int(_env("COMMIT_EVERY", 500)),
             poll_timeout=float(_env("POLL_TIMEOUT", 1.0)),
             integration_enabled=_bool(_env("INTEGRATION_ENABLED", "true")),
             integration_amount_threshold=float(_env("INTEGRATION_AMOUNT_THRESHOLD", 10000)),
@@ -93,4 +95,6 @@ class Settings:
             raise ValueError("LAYERING_COOLDOWN_HOURS must be >= 0")
         if settings.log_every <= 0:
             raise ValueError("LOG_EVERY must be > 0")
+        if settings.commit_every <= 0:
+            raise ValueError("COMMIT_EVERY must be > 0")
         return settings
