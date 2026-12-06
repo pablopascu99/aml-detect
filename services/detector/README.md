@@ -12,8 +12,6 @@ flowchart LR
     D --> R3[layering]
     R1 & R2 & R3 --> E[[detections.raw]]
     E --> G[gui]
-    E --> AE[alert-engine] --> AL[[alerts / cases]]
-    E --> P[persister] --> M[(MongoDB aml.detections)]
 ```
 
 ## Diseño
@@ -41,6 +39,38 @@ entre eventos; las que evalúan un patrón distribuido en el tiempo mantienen
 estado por cuenta, con las implicaciones de memoria y de reinicio que se
 describen en cada caso.
 
+## Garantía de entrega
+
+La entrega es *al menos una vez*. El detector desactiva la confirmación
+automática de posiciones y confirma él mismo, siempre después de que las
+detecciones originadas por un evento se hayan publicado. Si el servicio cae
+entre ambos momentos, el evento se vuelve a consumir y sus detecciones se
+emiten de nuevo.
+
+Que esa repetición sea inocua depende de cómo se construye el identificador de
+la detección. No es un valor aleatorio ni un contador, sino el resumen SHA-256
+del identificador de la transacción y de la versión de la regla, de modo que una
+detección repetida llega siempre con el mismo identificador y el consumidor
+posterior puede descartarla.
+
+La confirmación se agrupa cada `COMMIT_EVERY` mensajes en lugar de hacerse uno a
+uno. El motivo es que cada confirmación síncrona supone una escritura en el
+registro interno de desplazamientos de Kafka: a una escritura por transacción,
+el coordinador del grupo acaba saturándose y empieza a rechazar peticiones con
+`COORDINATOR_NOT_AVAILABLE`. En las pruebas de rendimiento, con confirmación por
+mensaje el servicio no pasaba de nueve mil eventos antes de abortar; agrupando
+cada 500 completó las reproducciones de 42.045 eventos sin interrupciones.
+
+Agrupar no debilita la garantía: lo que se reprocesa tras una caída son como
+mucho los mensajes del lote en curso, y por lo dicho arriba ese reproceso no
+genera detecciones nuevas. Subir `COMMIT_EVERY` reduce la carga sobre el
+coordinador y amplía la ventana de reproceso; bajarlo hace lo contrario.
+
+Un fallo de confirmación no termina el proceso. El coordinador puede estar
+reequilibrando el grupo o momentáneamente ocupado, así que se reintenta hasta
+cinco veces con espera creciente. La alternativa, abortar, costaba además el
+estado en memoria de las reglas con ventana.
+
 ## Configuración del servicio
 
 | Variable | Defecto | Descripción |
@@ -49,6 +79,7 @@ describen en cada caso.
 | `INPUT_TOPIC` | `transactions.enriched` | Topic de entrada |
 | `OUTPUT_TOPIC` | `detections.raw` | Topic de salida |
 | `CONSUMER_GROUP` | `detector` | Grupo de consumo |
+| `COMMIT_EVERY` | `500` | Mensajes procesados entre confirmaciones de posición |
 | `LOG_EVERY` | `1000` | Frecuencia de registro de progreso |
 
 Los parámetros propios de cada regla se documentan en su apartado
@@ -71,17 +102,6 @@ correspondiente.
     "merchant_category": "Property Investment",
     "merchant_risk_level": "medium",
     "threshold": 10000
-  },
-  "context": {
-    "transaction_timestamp": "2026-10-25T13:59:58.120+00:00",
-    "type": "SEPA_CT",
-    "nameDest": "AT536678856744393248",
-    "country": "ES",
-    "counterparty_country": "AT",
-    "counterparty_is_eu": true,
-    "counterparty_is_high_risk": false,
-    "is_cross_border": true,
-    "customer_risk_score": 83.4
   }
 }
 ```
@@ -99,26 +119,12 @@ ventana completa, que es la magnitud relevante para quien revise la alerta: en
 una detección de este tipo el campo `amount` recoge únicamente la operación que
 cerró el patrón y por sí solo no transmite el alcance de lo señalado.
 
-El bloque `context`, común a todas las reglas, describe la transacción que
-disparó la detección: su marca temporal (tiempo del evento), el tipo, el destino
-y los datos del enriquecimiento relevantes para valorar el riesgo. Lo consume el
-`alert-engine` para puntuar la alerta y fechar el caso sin volver a consultar el
-flujo ni el enriquecimiento (ver
-[services/alert-engine/README.md](../alert-engine/README.md)). En las reglas con
-estado solo refleja la operación de cierre, no las anteriores de la ventana. Es un
-campo añadido, opcional para los consumidores, por lo que el esquema se mantiene
-en `v1`.
-
 El campo `severity` tampoco es fijo: cada regla emite con la gravedad que
 corresponde a su fiabilidad, según se indica en su apartado.
 
 El evento se publica con clave `account`, de forma que todas las detecciones de
 una misma cuenta queden en la misma partición y lleguen ordenadas al motor de
-alertas (`alert-engine`) y a la interfaz.
-
-Como `detection_id` es determinista (hash de `transaction_id` y `rule`), el
-registro en MongoDB que mantiene el servicio `persister` usa ese identificador
-como `_id`: reprocesar el flujo no duplica detecciones persistidas.
+alertas y a la interfaz.
 
 ## Evaluación
 
@@ -139,6 +145,40 @@ operaciones ilícitas que contiene supera con amplitud la del conjunto completo.
 Las métricas obtenidas no son directamente trasladables a un flujo con la tasa
 base real, donde la precisión descendería al aumentar la proporción de
 operaciones legítimas expuestas a cada regla.
+
+### Medición del rendimiento
+
+El servicio incluye dos procedimientos de medida, que responden a preguntas
+distintas y no deben confundirse.
+
+`medir_rendimiento.py`, en la raíz del repositorio, mide el coste de evaluación
+de las reglas en aislamiento: reproduce las cuatro muestras sin intervención de
+Kafka y cronometra la evaluación. Solo usa la biblioteca estándar.
+
+```
+python medir_rendimiento.py
+```
+
+`detector/medir_latencia.py` mide el flujo completo en funcionamiento. Se
+ejecuta después de una reproducción, con los contenedores levantados, y no
+modifica nada: lee los dos topics y cruza las marcas `enriched_at` y
+`detected_at` que el enricher y el detector dejan en cada mensaje. Devuelve el
+caudal, la distribución de la latencia y el número de detecciones repetidas.
+
+```
+docker compose run --rm --entrypoint python detector -m detector.medir_latencia
+```
+
+No se emplea la marca de tiempo propia de Kafka porque el inyector la
+sobrescribe con el instante simulado de la reproducción.
+
+Conviene recordar que los modos de reproducción `rate` y `accelerated`
+sustituyen la marca temporal de cada transacción por el instante en que se
+publica. Eso comprime el intervalo que cubre la muestra, con lo que las ventanas
+de las reglas con estado dejan de discriminar y el recuento de detecciones de
+una reproducción no es comparable con el de los cuadernos de validación. Para
+medir el acierto de las reglas sirven los cuadernos; para medir el
+comportamiento del sistema, estos dos procedimientos.
 
 ## Reglas
 
@@ -352,7 +392,7 @@ El servicio ejecuta periódicamente una purga que elimina las cuentas cuya últi
 
 Tiempo del evento frente a reloj del servicio: la ventana se calcula sobre la marca temporal que viaja en el evento y no sobre la hora del servidor. La diferencia es relevante porque el inyector admite reproducción acelerada: con el reloj del servicio, una ventana de 48 horas del conjunto de datos transcurriría en segundos reales y no llegaría a cerrarse nunca. Tomando el tiempo del evento, la regla produce el mismo resultado en los tres modos de reproducción. El orden de llegada importa por el mismo motivo: la regla solo es correcta si las operaciones de una misma cuenta llegan ordenadas, lo que el particionado por nameOrig garantiza a lo largo de toda la cadena.
 
-Pérdida de estado ante un reinicio: a diferencia de la regla de integración, que se resuelve con la transacción en curso, esta depende de un estado que reside únicamente en memoria. Si el servicio se reinicia, las ventanas se vacían y durante las 48 horas siguientes la regla detectará de menos, al no recordar las transferencias anteriores a la interrupción. Las detecciones ya emitidas no se ven afectadas, puesto que residen en el topic de salida y el servicio `persister` las conserva en MongoDB (`aml.detections`).
+Pérdida de estado ante un reinicio: a diferencia de la regla de integración, que se resuelve con la transacción en curso, esta depende de un estado que reside únicamente en memoria. Si el servicio se reinicia, las ventanas se vacían y durante las 48 horas siguientes la regla detectará de menos, al no recordar las transferencias anteriores a la interrupción. Las detecciones ya emitidas no se ven afectadas, puesto que residen en el topic de salida.
 
 Resolverlo exigiría persistir el estado en un almacén externo o reconstruirlo al arrancar reprocesando la ventana desde el topic de entrada. Ambas opciones son viables, ya que el consumidor podría retroceder su posición de lectura, pero introducen una dependencia adicional o un tiempo de arranque proporcional al volumen de la ventana. Se ha optado por asumir la limitación, dado que en el entorno experimental los reinicios son controlados y la pérdida es temporal y acotada.
 

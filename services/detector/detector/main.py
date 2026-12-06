@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer, TopicPartition
 
 from .config import Settings
 from .rules import crear_reglas
@@ -70,6 +70,11 @@ class Detector:
         self.detecciones = 0
         self.fallidos = 0
         self.stopping = False
+        # Posicion alcanzada en cada particion y todavia sin confirmar. Se
+        # guarda por particion porque el consumidor las atiende de forma
+        # entrelazada y confirmar una no da por buenas las demas.
+        self.posiciones = {}
+        self.sin_confirmar = 0
 
     def stop(self, *_):
         log.info("Shutdown requested")
@@ -118,6 +123,58 @@ class Detector:
                 resultado["typology"], cuenta, regla.resumen(resultado["evidence"]),
             )
 
+    def _anotar(self, mensaje):
+        """Registra que este mensaje ya se ha tratado, sin confirmarlo aun."""
+        # Se confirma la posicion SIGUIENTE a la tratada, que es la que el
+        # consumidor debe retomar si el servicio se reinicia.
+        self.posiciones[(mensaje.topic(), mensaje.partition())] = mensaje.offset() + 1
+        self.sin_confirmar += 1
+
+    def _confirmar(self, forzar=False):
+        """Confirma por lotes las posiciones alcanzadas.
+
+        La confirmacion se agrupa en lugar de hacerse mensaje a mensaje porque
+        cada confirmacion sincrona es una escritura en el topic interno de
+        desplazamientos: a una transaccion por confirmacion, el coordinador del
+        grupo acaba saturado y empieza a rechazar las peticiones.
+
+        Agrupar no debilita la garantia de entrega. Se mantiene el "al menos una
+        vez": si el servicio cae, se reprocesan los mensajes del lote en curso.
+        Y reprocesarlos es inocuo, porque el identificador de deteccion se
+        deriva del identificador de la transaccion y de la regla, de modo que
+        una deteccion repetida produce el mismo identificador.
+
+        Los errores transitorios no se propagan: el coordinador puede estar
+        reequilibrando el grupo o momentaneamente ocupado, y en ese caso se
+        reintenta. Antes esta excepcion terminaba el proceso y, con el, se
+        perdia el estado en memoria de las reglas con ventana.
+        """
+        if not self.posiciones:
+            return
+        if not forzar and self.sin_confirmar < self.settings.commit_every:
+            return
+
+        # Las detecciones deben estar publicadas antes de dar por leido el
+        # evento que las origino; de lo contrario un reinicio las perderia.
+        self.producer.flush()
+        posiciones = [TopicPartition(t, p, o) for (t, p), o in self.posiciones.items()]
+
+        for intento in range(1, 6):
+            try:
+                self.consumer.commit(offsets=posiciones, asynchronous=False)
+                self.posiciones.clear()
+                self.sin_confirmar = 0
+                return
+            except KafkaException as error:
+                if intento == 5:
+                    raise
+                espera = 0.5 * intento
+                log.warning(
+                    "Confirmacion fallida (intento %d/5): %s. Reintentando en %.1fs",
+                    intento, error, espera,
+                )
+                time.sleep(espera)
+
     def _purgar_estado(self):
         """Libera periodicamente el estado que ya no puede producir detecciones."""
         liberadas = sum(regla.purgar() for regla in self.reglas)
@@ -148,15 +205,17 @@ class Detector:
                 evento = json.loads(mensaje.value().decode("utf-8"))
             except (ValueError, UnicodeDecodeError) as error:
                 log.warning("Mensaje descartado, JSON invalido: %s", error)
-                self.consumer.commit(mensaje, asynchronous=False)
+                self._anotar(mensaje)
+                self._confirmar()
                 continue
 
             self._procesar(evento)
             self.procesados += 1
 
-            # Confirmamos el offset solo tras haber publicado las detecciones
-            self.producer.flush()
-            self.consumer.commit(mensaje, asynchronous=False)
+            # La posicion se anota ahora y se confirma por lotes, siempre
+            # despues de haber publicado las detecciones que origino.
+            self._anotar(mensaje)
+            self._confirmar()
 
             if self.procesados % settings.log_every == 0:
                 self._purgar_estado()
@@ -166,6 +225,13 @@ class Detector:
                     self.procesados, self.detecciones, self.fallidos,
                     self.procesados / transcurrido if transcurrido else 0,
                 )
+
+        # Al salir se confirma lo que quede pendiente del ultimo lote, para no
+        # reprocesarlo innecesariamente en el siguiente arranque.
+        try:
+            self._confirmar(forzar=True)
+        except KafkaException as error:
+            log.error("No se pudo confirmar la ultima posicion: %s", error)
 
         self.producer.flush()
         self.consumer.close()
