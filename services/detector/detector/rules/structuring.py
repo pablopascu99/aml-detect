@@ -41,7 +41,7 @@ class Regla:
         self.settings = settings
         self.ventana = timedelta(hours=settings.structuring_window_hours)
         self.enfriamiento = timedelta(hours=settings.structuring_cooldown_hours)
-        # cuenta -> deque[(instante, importe)] de transferencias dentro de la ventana
+        # cuenta -> deque[(instante, importe, transaction_id)] de transferencias dentro de la ventana
         self.colas = {}
         # cuenta -> instante de la ultima deteccion emitida
         self.ultima_deteccion = {}
@@ -49,12 +49,12 @@ class Regla:
 
     # ------------------------------------------------------------------ estado
 
-    def _registrar(self, cuenta, instante, importe):
+    def _registrar(self, cuenta, instante, importe, transaccion):
         cola = self.colas.get(cuenta)
         if cola is None:
             cola = deque()
             self.colas[cuenta] = cola
-        cola.append((instante, importe))
+        cola.append((instante, importe, transaccion))
         limite = instante - self.ventana
         while cola and cola[0][0] < limite:
             cola.popleft()
@@ -110,11 +110,11 @@ class Regla:
         if not cuenta:
             return None
 
-        cola = self._registrar(cuenta, instante, importe)
+        cola = self._registrar(cuenta, instante, importe, evento.get("transaction_id"))
         if len(cola) < settings.structuring_min_transfers:
             return None
 
-        acumulado = sum(valor for _, valor in cola)
+        acumulado = sum(valor for _, valor, _ in cola)
         if acumulado < settings.structuring_min_total:
             return None
 
@@ -137,6 +137,11 @@ class Regla:
                 "ultima_operacion": instante.isoformat(),
                 "threshold": settings.structuring_threshold,
                 "minimo_acumulado": settings.structuring_min_total,
+                "transferencias_minimas": settings.structuring_min_transfers,
+                "tipo_operacion": settings.structuring_transfer_type,
+                # Operaciones de la ventana que componen el patron, en orden: permiten
+                # justificar la deteccion transaccion a transaccion.
+                "operaciones": [t for _, _, t in cola],
             },
         }
 

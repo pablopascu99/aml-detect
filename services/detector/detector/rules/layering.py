@@ -46,7 +46,7 @@ class Regla:
         self.settings = settings
         self.ventana = timedelta(hours=settings.layering_window_hours)
         self.enfriamiento = timedelta(hours=settings.layering_cooldown_hours)
-        # cuenta -> deque[(instante, destino, importe)] dentro de la ventana
+        # cuenta -> deque[(instante, destino, importe, transaction_id)] dentro de la ventana
         self.colas = {}
         # cuenta -> instante de la ultima deteccion emitida
         self.ultima_deteccion = {}
@@ -54,12 +54,12 @@ class Regla:
 
     # ------------------------------------------------------------------ estado
 
-    def _registrar(self, cuenta, instante, destino, importe):
+    def _registrar(self, cuenta, instante, destino, importe, transaccion):
         cola = self.colas.get(cuenta)
         if cola is None:
             cola = deque()
             self.colas[cuenta] = cola
-        cola.append((instante, destino, importe))
+        cola.append((instante, destino, importe, transaccion))
         limite = instante - self.ventana
         while cola and cola[0][0] < limite:
             cola.popleft()
@@ -120,11 +120,11 @@ class Regla:
         if not destino:
             return None
 
-        cola = self._registrar(cuenta, instante, destino, importe)
+        cola = self._registrar(cuenta, instante, destino, importe, evento.get("transaction_id"))
         if len(cola) < settings.layering_min_transfers:
             return None
 
-        distintos = {d for _, d, _ in cola}
+        distintos = {d for _, d, _, _ in cola}
         if len(distintos) < settings.layering_min_destinations:
             return None
 
@@ -140,7 +140,7 @@ class Regla:
             "evidence": {
                 "transaction_id": evento.get("transaction_id"),
                 "amount": round(importe, 2),
-                "importe_acumulado": round(sum(a for _, _, a in cola), 2),
+                "importe_acumulado": round(sum(a for _, _, a, _ in cola), 2),
                 "transferencias": len(cola),
                 "destinos_distintos": len(distintos),
                 "ventana_horas": settings.layering_window_hours,
@@ -148,6 +148,10 @@ class Regla:
                 "ultima_operacion": instante.isoformat(),
                 "suelo_importe": settings.layering_amount_floor,
                 "destinos_minimos": settings.layering_min_destinations,
+                "transferencias_minimas": settings.layering_min_transfers,
+                "tipo_operacion": settings.layering_transfer_type,
+                # Operaciones de la ventana que componen el patron, en orden
+                "operaciones": [t for _, _, _, t in cola],
             },
         }
 

@@ -28,6 +28,7 @@ HIGH_RISK_COUNTRY_WEIGHT = 20
 # Umbrales de prioridad, de mayor a menor
 PRIORITY_THRESHOLDS = (("critical", 85), ("high", 60), ("medium", 40))
 PRIORITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+PRIORITY_LABELS = {"critical": "crítica", "high": "alta", "medium": "media", "low": "baja"}
 
 
 class InvalidDetection(ValueError):
@@ -39,6 +40,15 @@ def priority_for(score):
         if score >= threshold:
             return name
     return "low"
+
+
+def priority_reason(score):
+    """Frase que justifica la prioridad a partir de la puntuacion y los umbrales."""
+    name = priority_for(score)
+    if name == "low":
+        return f"{score} puntos, por debajo de {PRIORITY_THRESHOLDS[-1][1]}: prioridad baja."
+    threshold = dict(PRIORITY_THRESHOLDS)[name]
+    return f"{score} puntos, igual o superior a {threshold}: prioridad {PRIORITY_LABELS[name]}."
 
 
 def alert_id_for(detection_id):
@@ -112,6 +122,7 @@ def build_alert(detection, created_at):
         "severity": detection.get("severity"),
         "risk_score": score,
         "priority": priority_for(score),
+        "priority_reason": priority_reason(score),
         "risk_factors": factors,
         "amount": flagged_amount(evidence),
         "transaction_id": evidence.get("transaction_id"),

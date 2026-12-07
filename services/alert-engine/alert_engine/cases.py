@@ -14,7 +14,7 @@ import hashlib
 from datetime import datetime, timedelta
 
 from . import narrative
-from .scoring import PRIORITY_RANK, STAGE_ORDER, priority_for
+from .scoring import PRIORITY_RANK, STAGE_LABELS, STAGE_ORDER, priority_for, priority_reason
 
 # Estados que gestiona el motor. Los de cierre (revisado, comunicado, descartado) los
 # fijara el analista; un caso en ellos ya no admite alertas nuevas.
@@ -114,6 +114,35 @@ class CaseBook:
         }
 
     @staticmethod
+    def _score_breakdown(alerts, typologies):
+        """Componentes de la puntuacion del caso; su suma es la puntuacion (0-100)."""
+        top = max(alerts, key=lambda entry: entry["risk_score"])
+        extra_typologies = len(typologies) - 1
+        extra_alerts = len(alerts) - 1
+        items = [{
+            "component": "max_alert_score",
+            "points": top["risk_score"],
+            "detail": f"Puntuación de la alerta más grave ({top['typology']}, {top['alert_id']})",
+        }]
+        if extra_typologies:
+            items.append({
+                "component": "extra_typologies",
+                "points": EXTRA_TYPOLOGY_WEIGHT * extra_typologies,
+                "detail": f"{extra_typologies} tipología(s) adicional(es) × {EXTRA_TYPOLOGY_WEIGHT}",
+            })
+        if extra_alerts:
+            items.append({
+                "component": "extra_alerts",
+                "points": min(EXTRA_ALERT_CAP, EXTRA_ALERT_WEIGHT * extra_alerts),
+                "detail": f"{extra_alerts} alerta(s) adicional(es) × {EXTRA_ALERT_WEIGHT}, "
+                          f"máximo {EXTRA_ALERT_CAP}",
+            })
+        total = sum(item["points"] for item in items)
+        if total > 100:
+            items.append({"component": "cap", "points": 100 - total, "detail": "Límite de 100 puntos"})
+        return items
+
+    @staticmethod
     def _recompute(case, now):
         alerts = case["alerts"]
         stages = {entry["aml_stage"] for entry in alerts}
@@ -125,20 +154,33 @@ class CaseBook:
         case["first_activity_at"] = alerts[0]["occurred_at"]
         case["last_activity_at"] = max((entry["occurred_at"] for entry in alerts), key=_ts)
 
-        score = (
-            max(entry["risk_score"] for entry in alerts)
-            + EXTRA_TYPOLOGY_WEIGHT * (len(typologies) - 1)
-            + min(EXTRA_ALERT_CAP, EXTRA_ALERT_WEIGHT * (len(alerts) - 1))
-        )
-        case["risk_score"] = min(100, score)
+        breakdown = CaseBook._score_breakdown(alerts, typologies)
+        case["score_breakdown"] = breakdown
+        case["risk_score"] = sum(item["points"] for item in breakdown)
         priority = priority_for(case["risk_score"])
+        case["priority_reason"] = priority_reason(case["risk_score"])
         if all(stage in stages for stage in STAGE_ORDER):
             priority = "critical"  # ciclo completo de blanqueo sobre la misma cuenta
+            case["priority_reason"] = (
+                "Las alertas cubren las tres fases del ciclo de blanqueo: prioridad crítica "
+                "con independencia de la puntuación."
+            )
         case["priority"] = priority
 
         if case["status"] in ACTIVE_STATUSES:
             escalate = len(typologies) > 1 or PRIORITY_RANK[priority] >= PRIORITY_RANK["critical"]
             case["status"] = "escalated" if escalate else "open"
+            if len(typologies) > 1:
+                case["status_reason"] = (
+                    f"Escalado: la cuenta activa {len(typologies)} tipologías distintas "
+                    f"({', '.join(STAGE_LABELS.get(s, s) for s in case['aml_stages'])})."
+                )
+            elif escalate:
+                case["status_reason"] = "Escalado: prioridad crítica."
+            else:
+                case["status_reason"] = (
+                    "Abierto: una sola tipología; se escalaría si la cuenta activara otra distinta."
+                )
 
         case["summary"] = narrative.case_summary(case)
         case["rationale"] = narrative.case_rationale(case)

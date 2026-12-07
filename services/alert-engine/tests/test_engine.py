@@ -92,3 +92,20 @@ def test_window_opens_a_new_case_and_restore_keeps_latest():
 
 def test_money_format():
     assert money(10392.5) == "10.392,50 €"
+
+
+def test_scores_are_explained():
+    alert = build_alert(detection("structuring", "2026-10-01T10:00:00Z", high_risk=True), NOW)
+    assert alert["priority_reason"] == "65 puntos, igual o superior a 60: prioridad alta."
+    book = CaseBook(window_days=30)
+    case = book.correlate(build_alert(detection("structuring", "2026-10-01T10:00:00Z"), NOW), NOW)
+    assert [i["component"] for i in case["score_breakdown"]] == ["max_alert_score"]
+    assert "Abierto" in case["status_reason"]
+    case = book.correlate(build_alert(detection("layering", "2026-10-02T10:00:00Z", n=2), NOW), NOW)
+    assert sum(i["points"] for i in case["score_breakdown"]) == case["risk_score"] == 65
+    assert "Escalado" in case["status_reason"]
+    case = book.correlate(build_alert(detection("integration", "2026-10-03T10:00:00Z", n=3, severity="high"), NOW), NOW)
+    assert case["risk_score"] == 60 + 30 + 10 and "tres fases" in case["priority_reason"]
+    for n in range(4, 8):
+        case = book.correlate(build_alert(detection("layering", "2026-10-04T10:00:00Z", n=n), NOW), NOW)
+    assert case["risk_score"] == 100 and case["score_breakdown"][-1]["component"] == "cap"

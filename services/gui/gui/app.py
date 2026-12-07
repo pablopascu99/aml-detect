@@ -1,22 +1,19 @@
-import json
-
 import networkx as nx
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from gui import explain, fmt
 from gui.config import Settings
-from gui.data import build_source
+from gui.data import alerts_frame, build_source, cases_frame, load_labels
 
 st.set_page_config(page_title="AML Detect", page_icon="🛡️", layout="wide")
 
 TYPOLOGY_COLORS = {"structuring": "#d97706", "layering": "#2563eb", "integration": "#7c3aed"}
-SEVERITY_LABEL = {"high": "Alta", "medium": "Media", "low": "Baja"}
-TYPOLOGY_LABEL = {"structuring": "Structuring", "layering": "Layering", "integration": "Integration"}
-PRIORITY_LABEL = {"critical": "Crítica", "high": "Alta", "medium": "Media", "low": "Baja"}
-STATUS_LABEL = {"open": "Abierto", "escalated": "Escalado", "closed": "Cerrado"}
-STAGE_LABEL = {"placement": "Colocación", "layering": "Estratificación", "integration": "Integración"}
+PRIORITY_COLORS = {"critical": "#b91c1c", "high": "#ea580c", "medium": "#ca8a04", "low": "#64748b"}
+PRIORITY_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "⚪"}
+STATUS_ICON = {"escalated": "⬆️", "open": "📂", "closed": "✔️"}
 
 settings = Settings.from_env()
 
@@ -26,9 +23,9 @@ def get_source():
     return build_source(settings)
 
 
-@st.cache_data(ttl=settings.cache_seconds, show_spinner="Cargando detecciones…")
-def load_detections(source_name):
-    return get_source().detections()
+@st.cache_data(ttl=settings.cache_seconds, show_spinner="Cargando alertas…")
+def load_alerts(source_name):
+    return get_source().alerts()
 
 
 @st.cache_data(ttl=settings.cache_seconds, show_spinner="Cargando casos…")
@@ -36,72 +33,220 @@ def load_cases(source_name):
     return get_source().cases()
 
 
-def money(value):
-    return f"{value:,.0f} €".replace(",", ".")
+@st.cache_data(ttl=settings.cache_seconds, show_spinner="Cargando operaciones…")
+def load_operations(source_name, ids):
+    return get_source().operations(list(ids))
 
 
-def fmt_detections(frame):
-    out = frame.copy()
-    out["typology"] = out["typology"].map(lambda x: TYPOLOGY_LABEL.get(x, x))
-    out["severity"] = out["severity"].map(lambda x: SEVERITY_LABEL.get(x, x))
-    return out
+@st.cache_data(show_spinner="Cargando etiquetas del dataset…")
+def load_dataset_labels(samples_dir):
+    return load_labels(samples_dir)
+
+
+def prio(value):
+    return f"{PRIORITY_ICON.get(value, '')} {explain.PRIORITY_LABEL.get(value, value)}"
+
+
+def status(value):
+    return f"{STATUS_ICON.get(value, '')} {explain.STATUS_LABEL.get(value, value)}"
+
+
+def typ(value):
+    return explain.TYPOLOGY_LABEL.get(value, value)
+
+
+def show_table(frame, formats=None, **kwargs):
+    """Tabla con cifras en formato español; los valores subyacentes siguen siendo numéricos."""
+    styler = frame.style.format({k: v for k, v in (formats or {}).items() if k in frame.columns}, na_rep="—")
+    return st.dataframe(styler, hide_index=True, width="stretch", **kwargs)
+
+
+def kv_table(pairs, key=None):
+    st.dataframe(pd.DataFrame(pairs, columns=["Dato", "Valor"]).astype(str), hide_index=True, width="stretch", key=key)
+
+
+def operation_ids(alert):
+    evidence = alert.get("evidence") or {}
+    return evidence.get("operaciones") or ([alert["transaction_id"]] if alert.get("transaction_id") else [])
+
+
+# ------------------------------------------------------------------ explicación de una alerta
+def render_alert(alert, key):
+    src = get_source()
+    evidence = alert.get("evidence") or {}
+    context = alert.get("context") or {}
+    info = explain.rule_info(alert.get("rule"))
+    ids = operation_ids(alert)
+    ops = load_operations(src.name, tuple(ids))
+
+    st.markdown(f"#### {typ(alert['typology'])} · {prio(alert['priority'])} · {alert['risk_score']} puntos")
+    st.caption(f"Regla `{alert['rule']}` · fase de {explain.STAGE_LABEL.get(alert['aml_stage'], '—').lower()} · "
+               f"ocurrida el {fmt.when(alert['occurred_at'])}")
+
+    sentence, checks = explain.explain_detection(alert["typology"], evidence, ops)
+    st.markdown("**1 · Por qué se ha detectado**")
+    st.info(sentence)
+    if checks:
+        st.dataframe(pd.DataFrame(checks), hide_index=True, width="stretch", key=f"{key}_checks")
+    st.caption(f"Qué busca la regla: {info['what']}")
+
+    st.markdown(f"**2 · Operaciones que componen la detección** ({len(ids)})")
+    if ops.empty:
+        st.caption("Las operaciones no están disponibles en el registro.")
+    else:
+        view = pd.DataFrame({
+            "": ops["transaction_id"].map(lambda t: "▶ disparo" if t == alert.get("transaction_id") else ""),
+            "Operación": ops["transaction_id"],
+            "Fecha": ops["timestamp"].map(fmt.when),
+            "Fecha en el dataset": ops["source_timestamp"].map(lambda v: fmt.when(v) if v else "—"),
+            "Tipo": ops["type"],
+            "Importe": ops["amount"],
+            "Destino": ops["nameDest"],
+            "País contraparte": ops["counterparty_country"],
+            "Alto riesgo": ops["counterparty_is_high_risk"].map(fmt.yes_no),
+        })
+        show_table(view, {"Importe": fmt.eur}, key=f"{key}_ops")
+        if alert["typology"] in ("structuring", "layering") and not evidence.get("operaciones"):
+            st.caption("Detección anterior a que el detector guardara la ventana completa: solo se conserva "
+                       "la operación de disparo.")
+        elif len(ops) > 1:
+            st.caption(f"Suma de las operaciones: {fmt.eur(ops['amount'].sum())}. "
+                       f"Destinos distintos: {fmt.integer(ops['nameDest'].nunique())}.")
+
+    st.markdown("**3 · Por qué esta prioridad**")
+    factors = pd.DataFrame([{
+        "Factor": explain.FACTOR_LABEL.get(f.get("factor"), f.get("factor")),
+        "Puntos": f.get("weight"), "Detalle": f.get("detail")} for f in alert.get("risk_factors") or []])
+    if not factors.empty:
+        show_table(factors, key=f"{key}_factors")
+    st.caption(alert.get("priority_reason") or explain.priority_reason(int(alert["risk_score"])))
+
+    with st.expander("Contexto de la operación de disparo y trazabilidad"):
+        kv_table([
+            ("Destino", context.get("nameDest") or evidence.get("nameDest") or "—"),
+            ("País de la cuenta", context.get("country") or "—"),
+            ("País de la contraparte", context.get("counterparty_country") or "—"),
+            ("Contraparte en la UE", fmt.yes_no(context.get("counterparty_is_eu"))),
+            ("Contraparte en tercer país de alto riesgo", fmt.yes_no(context.get("counterparty_is_high_risk"))),
+            ("Operación transfronteriza", fmt.yes_no(context.get("is_cross_border"))),
+            ("Puntuación de riesgo del cliente (enriquecimiento)", fmt.number(context.get("customer_risk_score"), 1)),
+        ], key=f"{key}_context")
+        st.caption("La puntuación del cliente, la operativa transfronteriza y la contraparte fuera de la UE se "
+                   "muestran como contexto pero no puntúan: en este dataset no distinguen el blanqueo de la "
+                   "operativa normal (ver la página Reglas).")
+        chain = [("Caso", alert.get("case_id") or "—"), ("Alerta", alert["alert_id"]),
+                 ("Detección", alert["detection_id"]), ("Transacción de disparo", alert.get("transaction_id") or "—")]
+        for label, collection, ident in (("Detección", "detections", alert["detection_id"]),
+                                         ("Alerta", "alerts", alert["alert_id"])):
+            meta = src.provenance(collection, ident)
+            if meta:
+                chain.append((f"Origen de la {label.lower()} en Kafka",
+                              f"{meta.get('topic')} · partición {meta.get('partition')} · offset {meta.get('offset')} · "
+                              f"guardada el {fmt.when(meta.get('persisted_at'), seconds=True)}"))
+        kv_table(chain, key=f"{key}_chain")
+
+
+# ------------------------------------------------------------------ gráficos
+def network_figure(center, edges, flagged=()):
+    flagged = set(flagged)
+    g = nx.DiGraph()
+    for e in edges.itertuples():
+        g.add_edge(e.src, e.dst, count=e.count, total=e.total_amount)
+    pos = nx.spring_layout(g, seed=7, k=0.9)
+    fig = go.Figure()
+    for u, v, d in g.edges(data=True):
+        hot = u == center and v in flagged
+        x0, y0, x1, y1 = *pos[u], *pos[v]
+        fig.add_trace(go.Scatter(
+            x=[x0, x1, None], y=[y0, y1, None], mode="lines", showlegend=False, hoverinfo="text",
+            line=dict(width=1.5 + min(6, d["total"] / 20000), color="#dc2626" if hot else "#cbd5e1"),
+            text=f"{u} → {v}<br>{fmt.integer(d['count'])} operaciones · {fmt.eur(d['total'])}"))
+        fig.add_annotation(x=x1, y=y1, ax=x0, ay=y0, xref="x", yref="y", axref="x", ayref="y", showarrow=True,
+                           arrowhead=2, arrowsize=1, arrowwidth=1, arrowcolor="#dc2626" if hot else "#94a3b8",
+                           standoff=8, text="")
+    nodes = list(g.nodes)
+    color = ["#b91c1c" if n == center else "#f97316" if n in flagged else "#2563eb" for n in nodes]
+    size = [24 if n == center else 15 if n in flagged else 10 for n in nodes]
+    fig.add_trace(go.Scatter(x=[pos[n][0] for n in nodes], y=[pos[n][1] for n in nodes], mode="markers",
+                             marker=dict(size=size, color=color), text=nodes, hoverinfo="text", showlegend=False))
+    fig.update_layout(height=460, margin=dict(l=0, r=0, t=10, b=0), xaxis=dict(visible=False),
+                      yaxis=dict(visible=False), plot_bgcolor="rgba(0,0,0,0)")
+    return fig
+
+
+def breakdown_figure(items, total):
+    labels = [explain.FACTOR_LABEL.get(i["component"], i["component"]) for i in items] + ["Puntuación"]
+    fig = go.Figure(go.Waterfall(
+        x=labels, y=[i["points"] for i in items] + [total], measure=["relative"] * len(items) + ["total"],
+        text=[f"{i['points']:+d}" for i in items] + [str(total)], textposition="outside",
+        connector=dict(line=dict(color="#cbd5e1")), increasing=dict(marker=dict(color="#2563eb")),
+        decreasing=dict(marker=dict(color="#94a3b8")), totals=dict(marker=dict(color="#0f172a"))))
+    for name, threshold in explain.PRIORITY_THRESHOLDS:
+        fig.add_hline(y=threshold, line_dash="dot", line_color=PRIORITY_COLORS[name],
+                      annotation_text=f"{explain.PRIORITY_LABEL[name]} ≥ {threshold}", annotation_position="right")
+    fig.update_layout(height=300, margin=dict(l=0, r=90, t=20, b=0), yaxis=dict(range=[0, 110], title="Puntos"),
+                      showlegend=False)
+    return fig
 
 
 # ------------------------------------------------------------------ páginas
-def page_resumen(det):
+def page_resumen(alerts, cases):
     st.title("Resumen")
-    if det.empty:
-        st.info("Todavía no hay detecciones. Lanza el inyector y comprueba que el detector está en marcha.")
+    if alerts.empty:
+        st.info("Todavía no hay alertas. Lanza el inyector y comprueba que el detector y el alert-engine están en marcha.")
         return
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Detecciones", f"{len(det):,}".replace(",", "."))
-    c2.metric("Cuentas implicadas", f"{det['account'].nunique():,}".replace(",", "."))
-    c3.metric("Gravedad alta", f"{(det['severity'] == 'high').sum():,}".replace(",", "."))
-    c4.metric("Importe señalado", money(det["amount"].sum()))
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Alertas", fmt.integer(len(alerts)))
+    c2.metric("Casos", fmt.integer(len(cases)))
+    c3.metric("Casos críticos o altos", fmt.integer(cases["priority"].isin(["critical", "high"]).sum()) if not cases.empty else "0")
+    c4.metric("Casos escalados", fmt.integer((cases["status"] == "escalated").sum()) if not cases.empty else "0")
+    c5.metric("Importe señalado", fmt.eur(cases["amount_flagged"].sum(), 0) if not cases.empty else "—")
 
-    left, right = st.columns([1, 2])
-    by_typ = det.groupby("typology").size().reset_index(name="n")
-    by_typ["tipología"] = by_typ["typology"].map(lambda x: TYPOLOGY_LABEL.get(x, x))
-    fig = px.bar(by_typ, x="n", y="tipología", orientation="h", color="typology",
-                 color_discrete_map=TYPOLOGY_COLORS, labels={"n": "Detecciones", "tipología": ""})
-    fig.update_layout(showlegend=False, height=320, margin=dict(l=0, r=0, t=30, b=0), title="Por tipología")
+    left, right = st.columns(2)
+    by_typ = alerts.groupby("typology").size().reset_index(name="n")
+    by_typ["Tipología"] = by_typ["typology"].map(typ)
+    fig = px.bar(by_typ, x="n", y="Tipología", orientation="h", color="typology", color_discrete_map=TYPOLOGY_COLORS,
+                 labels={"n": "Alertas", "Tipología": ""}, title="Alertas por tipología")
+    fig.update_layout(showlegend=False, height=300, margin=dict(l=0, r=0, t=40, b=0), separators=",.")
     left.plotly_chart(fig, width="stretch")
+    if not cases.empty:
+        by_prio = cases.groupby(["priority", "status"]).size().reset_index(name="n")
+        by_prio["Prioridad"] = by_prio["priority"].map(lambda p: explain.PRIORITY_LABEL.get(p, p))
+        by_prio["Estado"] = by_prio["status"].map(lambda s: explain.STATUS_LABEL.get(s, s))
+        order = [explain.PRIORITY_LABEL[p] for p in ("critical", "high", "medium", "low")]
+        fig2 = px.bar(by_prio, x="Prioridad", y="n", color="Estado", category_orders={"Prioridad": order},
+                      labels={"n": "Casos", "Prioridad": ""}, title="Casos por prioridad y estado")
+        fig2.update_layout(height=300, margin=dict(l=0, r=0, t=40, b=0), legend_title_text="", separators=",.")
+        right.plotly_chart(fig2, width="stretch")
 
-    daily = (det.assign(dia=det["detected_at"].dt.tz_convert("Europe/Madrid").dt.to_period("W").dt.start_time)
-             .groupby(["dia", "typology"]).size().reset_index(name="n"))
-    fig2 = px.bar(daily, x="dia", y="n", color="typology", color_discrete_map=TYPOLOGY_COLORS,
-                  labels={"dia": "Semana", "n": "Detecciones", "typology": "Tipología"})
-    fig2.update_layout(height=320, margin=dict(l=0, r=0, t=30, b=0), title="Evolución semanal", legend_title_text="")
-    right.plotly_chart(fig2, width="stretch")
-
-    st.subheader("Cuentas con más detecciones")
-    top = (det.groupby("account").agg(detecciones=("detection_id", "size"), importe=("amount", "sum"),
-                                      tipologias=("typology", lambda s: ", ".join(sorted({TYPOLOGY_LABEL.get(x, x) for x in s}))))
-           .sort_values("detecciones", ascending=False).head(10).reset_index())
-    top["importe"] = top["importe"].map(money)
-    st.dataframe(top.rename(columns={"account": "Cuenta", "detecciones": "Detecciones", "importe": "Importe", "tipologias": "Tipologías"}),
-                 hide_index=True, width="stretch")
+        st.subheader("Cola de trabajo: los 10 casos más prioritarios")
+        top = cases.head(10)
+        show_table(pd.DataFrame({
+            "Prioridad": top["priority"].map(prio), "Puntos": top["risk_score"], "Estado": top["status"].map(status),
+            "Cuenta": top["account"], "Tipologías": top["typologies"].map(lambda ts: ", ".join(typ(t) for t in ts or [])),
+            "Alertas": top["alert_count"], "Importe señalado": top["amount_flagged"]}),
+            {"Importe señalado": fmt.eur})
+        st.caption("Abre la sección Casos para ver el fundamento de cada uno.")
 
 
-def page_casos(det):
+def case_breakdown(case):
+    items = case.get("score_breakdown")
+    if isinstance(items, list) and items:
+        return items
+    alerts = [{**a, "alert_id": a.get("alert_id")} for a in case.get("alerts") or []]
+    return explain.case_breakdown(alerts) if alerts else []
+
+
+def page_casos(alerts, cases):
     st.title("Casos")
-    try:
-        cases = load_cases(get_source().name)
-    except Exception as error:  # noqa: BLE001
-        st.error(f"No se pudo leer el topic de casos: {type(error).__name__}: {error}")
-        return
     if cases.empty:
         st.info("Todavía no hay casos. Comprueba que el alert-engine está en marcha.")
         return
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Casos", len(cases))
-    c2.metric("Críticos o altos", int(cases["priority"].isin(["critical", "high"]).sum()))
-    c3.metric("Escalados", int((cases["status"] == "escalated").sum()))
-    c4.metric("Importe señalado", money(cases["amount_flagged"].sum()))
-
     f1, f2, f3 = st.columns([2, 2, 3])
-    prios = f1.multiselect("Prioridad", list(PRIORITY_LABEL), format_func=lambda x: PRIORITY_LABEL[x], placeholder="Todas")
-    states = f2.multiselect("Estado", list(STATUS_LABEL), format_func=lambda x: STATUS_LABEL[x], placeholder="Todos")
+    prios = f1.multiselect("Prioridad", list(explain.PRIORITY_LABEL), format_func=lambda x: explain.PRIORITY_LABEL[x],
+                           placeholder="Todas")
+    states = f2.multiselect("Estado", list(explain.STATUS_LABEL), format_func=lambda x: explain.STATUS_LABEL[x],
+                            placeholder="Todos")
     text = f3.text_input("Cuenta (IBAN o parte)", key="casos_cuenta")
     view = cases
     if prios:
@@ -110,114 +255,126 @@ def page_casos(det):
         view = view[view["status"].isin(states)]
     if text:
         view = view[view["account"].str.contains(text.strip(), case=False, na=False)]
-    st.caption(f"{len(view)} casos, ordenados por prioridad y puntuación de riesgo")
+    st.caption(f"{fmt.integer(len(view))} casos, ordenados por prioridad y puntuación. Selecciona uno para ver por qué existe.")
     shown = pd.DataFrame({
-        "Prioridad": view["priority"].map(lambda x: PRIORITY_LABEL.get(x, x)),
-        "Puntuación": view["risk_score"],
-        "Estado": view["status"].map(lambda x: STATUS_LABEL.get(x, x)),
-        "Cuenta": view["account"],
-        "Tipologías": view["typologies"].map(lambda ts: ", ".join(TYPOLOGY_LABEL.get(t, t) for t in (ts or []))),
-        "Alertas": view["alert_count"],
-        "Importe (€)": view["amount_flagged"],
-        "Última actividad": view["last_activity_at"],
-    })
-    event = st.dataframe(shown, hide_index=True, width="stretch", height=340, on_select="rerun",
-                         selection_mode="single-row",
-                         column_config={"Importe (€)": st.column_config.NumberColumn(format="%.2f"),
-                                        "Puntuación": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d"),
-                                        "Última actividad": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")})
+        "Prioridad": view["priority"].map(prio), "Puntos": view["risk_score"], "Estado": view["status"].map(status),
+        "Cuenta": view["account"], "Tipologías": view["typologies"].map(lambda ts: ", ".join(typ(t) for t in ts or [])),
+        "Alertas": view["alert_count"], "Importe señalado": view["amount_flagged"],
+        "Última actividad": view["last_activity_at"]})
+    event = show_table(shown, {"Importe señalado": fmt.eur, "Última actividad": fmt.when}, height=320,
+                       on_select="rerun", selection_mode="single-row",
+                       column_config={"Puntos": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d")})
     rows = event.selection.rows if event and event.selection else []
     if not rows:
-        st.caption("Selecciona un caso para ver su fundamento y su cronología.")
         return
-    case = view.iloc[rows[0]]
     st.divider()
+    render_case(view.iloc[rows[0]].to_dict(), alerts)
+
+
+def render_case(case, alerts):
+    cid = case["case_id"]
     st.subheader(case["summary"] or case["case_id"])
-    st.caption(f"Caso `{case['case_id']}` · versión {int(case['version'])} · prioridad "
-               f"{PRIORITY_LABEL.get(case['priority'], case['priority'])} · fases: "
-               + ", ".join(STAGE_LABEL.get(s, s) for s in (case["aml_stages"] or [])))
+    st.markdown(f"{prio(case['priority'])} · {status(case['status'])} · **{case['risk_score']} puntos** · "
+                f"{fmt.integer(case['alert_count'])} alertas · {fmt.eur(case['amount_flagged'])} señalados")
+    st.caption(f"Caso `{case['case_id']}` · versión {int(case['version'])} · actividad del "
+               f"{fmt.when(case['first_activity_at'])} al {fmt.when(case['last_activity_at'])}")
+
     left, right = st.columns([3, 2])
     with left:
-        st.markdown("**Fundamento**")
-        for line in case["rationale"] or []:
-            st.markdown(f"- {line}")
+        st.markdown("**Por qué esta prioridad**")
+        items = case_breakdown(case)
+        if items:
+            st.plotly_chart(breakdown_figure(items, int(case["risk_score"])), width="stretch", key=f"{cid}_waterfall")
+            show_table(pd.DataFrame([{"Componente": explain.FACTOR_LABEL.get(i["component"], i["component"]),
+                                      "Puntos": i["points"], "Detalle": i["detail"]} for i in items]), key=f"{cid}_breakdown")
+        st.caption(case.get("priority_reason") or explain.priority_reason(int(case["risk_score"])))
     with right:
+        st.markdown("**Por qué este estado**")
+        st.write(case.get("status_reason") or ("Escalado: más de una tipología o prioridad crítica."
+                                               if case["status"] == "escalated" else "Abierto: una sola tipología."))
         st.markdown("**Acción recomendada**")
         st.info(case["recommended_action"] or "Sin acción recomendada.")
-        st.button("Investigar esta cuenta →", key="caso_cuenta", on_click=open_account, args=(case["account"],))
-    st.markdown("**Cronología de alertas**")
-    timeline = pd.DataFrame(case["alerts"] or [])
-    if not timeline.empty:
-        timeline["occurred_at"] = pd.to_datetime(timeline["occurred_at"], utc=True, errors="coerce")
-        timeline = timeline.sort_values("occurred_at")
-        timeline["typology"] = timeline["typology"].map(lambda x: TYPOLOGY_LABEL.get(x, x))
-        timeline["priority"] = timeline["priority"].map(lambda x: PRIORITY_LABEL.get(x, x))
-        st.dataframe(timeline[["occurred_at", "typology", "priority", "amount", "description"]].rename(columns={
-            "occurred_at": "Fecha", "typology": "Tipología", "priority": "Prioridad", "amount": "Importe (€)",
-            "description": "Descripción"}), hide_index=True, width="stretch",
-            column_config={"Fecha": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
-                           "Importe (€)": st.column_config.NumberColumn(format="%.2f")})
+        st.button("Investigar esta cuenta →", key=f"{cid}_cuenta", on_click=open_account, args=(case["account"],))
+
+    st.markdown("**Fundamento**")
+    for line in case["rationale"] or []:
+        st.markdown(f"- {line}")
+
+    mine = alerts[alerts["alert_id"].isin(case["alert_ids"] or [])].sort_values("occurred_at")
+    if not mine.empty:
+        st.markdown("**Cronología de las alertas**")
+        timeline = mine.assign(Tipología=mine["typology"].map(typ), Fase=mine["aml_stage"].map(explain.STAGE_LABEL.get),
+                               Importe=mine["amount"].map(fmt.eur), Fecha=mine["occurred_at"].dt.tz_convert(fmt.TZ))
+        fig = px.scatter(timeline, x="Fecha", y="Fase", color="typology", color_discrete_map=TYPOLOGY_COLORS,
+                         size=[18] * len(timeline), hover_data={"Importe": True, "typology": False, "Tipología": True},
+                         category_orders={"Fase": [explain.STAGE_LABEL[s] for s in explain.STAGE_ORDER]})
+        fig.update_layout(height=220, margin=dict(l=0, r=0, t=10, b=0), showlegend=False, yaxis_title="")
+        st.plotly_chart(fig, width="stretch", key=f"{cid}_timeline")
+
+        st.markdown("**Alertas del caso**: despliega cada una para ver su justificación completa")
+        for i, alert in enumerate(mine.to_dict("records")):
+            with st.expander(f"{fmt.when(alert['occurred_at'])} · {typ(alert['typology'])} · "
+                             f"{prio(alert['priority'])} · {fmt.eur(alert['amount'])}"):
+                render_alert(alert, key=f"{cid}_{alert['alert_id']}")
+
+        st.markdown("**Red de la cuenta**")
+        flagged = set()
+        for alert in mine.to_dict("records"):
+            ops = load_operations(get_source().name, tuple(operation_ids(alert)))
+            flagged |= set(ops["nameDest"].dropna()) if not ops.empty else set()
+        try:
+            edges = get_source().case_network(case["account"], sorted(flagged))
+        except Exception as error:  # noqa: BLE001
+            st.warning(f"No se pudo consultar el grafo: {type(error).__name__}")
+            edges = pd.DataFrame()
+        if edges.empty:
+            st.caption("Sin relaciones en el grafo.")
+        else:
+            st.plotly_chart(network_figure(case["account"], edges, flagged), width="stretch", key=f"{cid}_network")
+            st.caption("Rojo oscuro: la cuenta del caso. Naranja y flechas rojas: destinos de las operaciones señaladas. "
+                       "Gris: resto de relaciones de la cuenta y, desde los destinos señalados, el salto siguiente. "
+                       "El grosor es proporcional al importe total transferido.")
 
 
-def page_detecciones(det):
-    st.title("Detecciones")
-    if det.empty:
-        st.info("No hay detecciones que mostrar.")
+def page_alertas(alerts):
+    st.title("Alertas")
+    if alerts.empty:
+        st.info("No hay alertas que mostrar.")
         return
     f1, f2, f3, f4 = st.columns([2, 2, 3, 3])
-    typs = f1.multiselect("Tipología", sorted(det["typology"].dropna().unique()),
-                          format_func=lambda x: TYPOLOGY_LABEL.get(x, x), placeholder="Todas")
-    sevs = f2.multiselect("Gravedad", ["high", "medium", "low"], format_func=lambda x: SEVERITY_LABEL[x], placeholder="Todas")
-    dmin, dmax = det["detected_at"].min().date(), det["detected_at"].max().date()
-    rango = f3.date_input("Fechas", (dmin, dmax), min_value=dmin, max_value=dmax)
+    typs = f1.multiselect("Tipología", sorted(alerts["typology"].dropna().unique()), format_func=typ, placeholder="Todas")
+    prios = f2.multiselect("Prioridad", list(explain.PRIORITY_LABEL), format_func=lambda x: explain.PRIORITY_LABEL[x],
+                           placeholder="Todas")
+    dmin = alerts["occurred_at"].min().tz_convert(fmt.TZ).date()
+    dmax = alerts["occurred_at"].max().tz_convert(fmt.TZ).date()
+    rango = f3.date_input("Fechas", (dmin, dmax), min_value=dmin, max_value=dmax, format="DD/MM/YYYY")
     text = f4.text_input("Cuenta (IBAN o parte)")
-
-    view = det
+    view = alerts
     if typs:
         view = view[view["typology"].isin(typs)]
-    if sevs:
-        view = view[view["severity"].isin(sevs)]
+    if prios:
+        view = view[view["priority"].isin(prios)]
     if isinstance(rango, tuple) and len(rango) == 2:
-        dates = view["detected_at"].dt.date
+        dates = view["occurred_at"].dt.tz_convert(fmt.TZ).dt.date
         view = view[(dates >= rango[0]) & (dates <= rango[1])]
     if text:
         view = view[view["account"].str.contains(text.strip(), case=False, na=False)]
-
-    st.caption(f"{len(view)} detecciones. Importe: acumulado de la ventana en structuring y layering; "
-               "importe de la operación en integration.")
-    shown = fmt_detections(view)[["detected_at", "typology", "severity", "account", "amount", "nameDest", "rule"]].rename(columns={
-        "detected_at": "Fecha", "typology": "Tipología", "severity": "Gravedad", "account": "Cuenta origen",
-        "amount": "Importe (€)", "nameDest": "Destino", "rule": "Regla"})
-    event = st.dataframe(shown, hide_index=True, width="stretch", height=360, on_select="rerun",
-                         selection_mode="single-row",
-                         column_config={"Importe (€)": st.column_config.NumberColumn(format="%.2f"),
-                                        "Fecha": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")})
+    st.caption(f"{fmt.integer(len(view))} alertas. Una alerta por detección. Importe: acumulado de la ventana en "
+               "fraccionamiento y estratificación; importe de la operación en integración.")
+    shown = pd.DataFrame({
+        "Fecha": view["occurred_at"], "Tipología": view["typology"].map(typ), "Prioridad": view["priority"].map(prio),
+        "Puntos": view["risk_score"], "Cuenta": view["account"], "Importe": view["amount"], "Regla": view["rule"],
+        "Caso": view["case_id"]})
+    event = show_table(shown, {"Importe": fmt.eur, "Fecha": fmt.when}, height=340, on_select="rerun",
+                       selection_mode="single-row")
     rows = event.selection.rows if event and event.selection else []
     if not rows:
-        st.caption("Selecciona una fila para ver el detalle.")
+        st.caption("Selecciona una alerta para ver su justificación.")
         return
-    row = view.iloc[rows[0]]
+    alert = view.iloc[rows[0]].to_dict()
     st.divider()
-    st.subheader(f"Detalle · {TYPOLOGY_LABEL.get(row['typology'], row['typology'])}")
-    a, b = st.columns(2)
-    with a:
-        st.markdown("**Por qué se ha activado**")
-        st.json(row["evidence"] if isinstance(row["evidence"], dict) else json.loads(row["evidence"]))
-        st.caption(f"Regla `{row['rule']}` · identificador `{row['detection_id']}`")
-    with b:
-        st.markdown("**Contexto de la transacción**")
-        try:
-            ctx = get_source().transaction(row["transaction_id"]) if row["transaction_id"] else {}
-        except Exception as error:  # noqa: BLE001
-            ctx, _ = {}, st.warning(f"No se pudo consultar el contexto: {type(error).__name__}")
-        if ctx:
-            keep = ["timestamp", "type", "amount", "category", "nameOrig", "nameDest", "city", "country",
-                    "counterparty_country", "counterparty_is_high_risk", "is_cross_border", "payment_method",
-                    "merchant_id", "customer_risk_score", "risk_score"]
-            st.json({k: ctx[k] for k in keep if k in ctx and ctx[k] is not None}, expanded=True)
-        else:
-            st.caption("Sin contexto disponible para esta transacción.")
-    st.button("Investigar esta cuenta →", on_click=open_account, args=(row["account"],))
+    render_alert(alert, key="alerta")
+    st.button("Investigar esta cuenta →", on_click=open_account, args=(alert["account"],))
 
 
 def open_account(iban):
@@ -225,39 +382,14 @@ def open_account(iban):
     st.session_state["pagina"] = "Cuenta"
 
 
-def graph_figure(center, edges):
-    g = nx.DiGraph()
-    for e in edges.itertuples():
-        g.add_edge(e.src, e.dst, count=e.count, total=e.total_amount)
-    pos = nx.spring_layout(g, seed=7, k=0.9)
-    fig = go.Figure()
-    for u, v, d in g.edges(data=True):
-        x0, y0, x1, y1 = *pos[u], *pos[v]
-        fig.add_trace(go.Scatter(x=[x0, x1, None], y=[y0, y1, None], mode="lines",
-                                 line=dict(width=1 + min(6, d["total"] / 20000), color="#94a3b8"),
-                                 hoverinfo="text", text=f"{d['count']} operaciones · {money(d['total'])}", showlegend=False))
-    nodes = list(g.nodes)
-    colors = ["#dc2626" if n == center else "#2563eb" for n in nodes]
-    fig.add_trace(go.Scatter(x=[pos[n][0] for n in nodes], y=[pos[n][1] for n in nodes], mode="markers",
-                             marker=dict(size=[22 if n == center else 12 for n in nodes], color=colors),
-                             text=[n for n in nodes], hoverinfo="text", showlegend=False))
-    fig.update_layout(height=460, margin=dict(l=0, r=0, t=10, b=0), xaxis=dict(visible=False), yaxis=dict(visible=False),
-                      plot_bgcolor="rgba(0,0,0,0)")
-    return fig
-
-
-def page_cuenta(det):
+def page_cuenta(alerts, cases):
     st.title("Cuenta")
-    options = list(det["account"].dropna().unique()) if not det.empty else []
+    options = list(alerts["account"].dropna().unique()) if not alerts.empty else []
     typed = st.text_input("IBAN de la cuenta", key="cuenta_input", placeholder="ES0955127736731093837369")
-    if options:
-        picked = st.selectbox("…o elige una cuenta con detecciones", [""] + options,
-                              format_func=lambda x: x or "—", index=0)
-        iban = picked or typed.strip()
-    else:
-        iban = typed.strip()
+    picked = st.selectbox("…o elige una cuenta con alertas", [""] + options, format_func=lambda x: x or "—") if options else ""
+    iban = picked or typed.strip()
     if not iban:
-        st.caption("Escribe un IBAN o elige una cuenta con detecciones.")
+        st.caption("Escribe un IBAN o elige una cuenta con alertas.")
         return
     src = get_source()
     try:
@@ -269,53 +401,178 @@ def page_cuenta(det):
     if txs.empty:
         st.warning("La cuenta no aparece en el grafo.")
         return
-    mine = det[det["account"] == iban] if not det.empty else det
+    mine = alerts[alerts["account"] == iban] if not alerts.empty else alerts
+    my_cases = cases[cases["account"] == iban] if not cases.empty else cases
     sent, recv = txs[txs["direction"] == "enviada"], txs[txs["direction"] == "recibida"]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Detecciones", len(mine))
-    c2.metric("Enviado", money(sent["amount"].sum()))
-    c3.metric("Recibido", money(recv["amount"].sum()))
-    c4.metric("Contrapartes", txs["counterparty"].nunique())
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Casos", fmt.integer(len(my_cases)))
+    c2.metric("Alertas", fmt.integer(len(mine)))
+    c3.metric("Enviado", fmt.eur(sent["amount"].sum(), 0))
+    c4.metric("Recibido", fmt.eur(recv["amount"].sum(), 0))
+    c5.metric("Contrapartes", fmt.integer(txs["counterparty"].nunique()))
 
+    if not my_cases.empty:
+        st.subheader("Casos de la cuenta")
+        show_table(pd.DataFrame({"Caso": my_cases["case_id"], "Prioridad": my_cases["priority"].map(prio),
+                                 "Estado": my_cases["status"].map(status), "Resumen": my_cases["summary"]}))
     left, right = st.columns([3, 2])
     with left:
         st.subheader("Red de transferencias")
         if edges.empty:
             st.caption("Sin relaciones agregadas.")
         else:
-            st.plotly_chart(graph_figure(iban, edges), width="stretch")
+            st.plotly_chart(network_figure(iban, edges), width="stretch")
             st.caption("Rojo: la cuenta investigada. El grosor de cada línea es proporcional al importe total.")
     with right:
-        st.subheader("Detecciones de la cuenta")
+        st.subheader("Alertas de la cuenta")
         if mine.empty:
             st.caption("Ninguna.")
         else:
-            st.dataframe(fmt_detections(mine)[["detected_at", "typology", "severity", "amount"]].rename(columns={
-                "detected_at": "Fecha", "typology": "Tipología", "severity": "Gravedad", "amount": "Importe (€)"}),
-                hide_index=True, width="stretch",
-                column_config={"Fecha": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
-                               "Importe (€)": st.column_config.NumberColumn(format="%.2f")})
+            show_table(pd.DataFrame({"Fecha": mine["occurred_at"], "Tipología": mine["typology"].map(typ),
+                                     "Prioridad": mine["priority"].map(prio), "Importe": mine["amount"]}),
+                       {"Fecha": fmt.when, "Importe": fmt.eur})
     st.subheader("Transacciones")
-    st.dataframe(txs.rename(columns={"transaction_id": "ID", "timestamp": "Fecha", "direction": "Sentido",
-                                     "counterparty": "Contraparte", "amount": "Importe (€)", "type": "Tipo",
-                                     "category": "Categoría"}),
-                 hide_index=True, width="stretch", height=320,
-                 column_config={"Importe (€)": st.column_config.NumberColumn(format="%.2f")})
+    show_table(pd.DataFrame({"Operación": txs["transaction_id"], "Fecha": txs["timestamp"], "Sentido": txs["direction"],
+                             "Contraparte": txs["counterparty"], "Importe": txs["amount"], "Tipo": txs["type"],
+                             "Categoría": txs["category"]}),
+               {"Fecha": fmt.when, "Importe": fmt.eur}, height=320)
 
 
-def page_sistema(det):
+def page_reglas():
+    st.title("Reglas y modelo de puntuación")
+    st.markdown("Cada decisión del sistema se toma con reglas explícitas y parámetros fijos. Esta página recoge "
+                "**qué** se detecta, **cuándo** una alerta sube de prioridad y **cuándo** un caso se escala.")
+    st.markdown("Recorrido de un evento: transacción → **detección** (detector, una por regla que se cumple) → "
+                "**alerta** (alert-engine, una por detección, con puntuación) → **caso** (alertas de la misma cuenta "
+                f"separadas como mucho {explain.CASE_WINDOW_DAYS} días en tiempo del evento).")
+
+    st.subheader("1 · Reglas de detección")
+    for rule, info in explain.RULES.items():
+        stage = explain.STAGE_LABEL[explain.STAGES[info["typology"]]]
+        with st.expander(f"{typ(info['typology'])} · `{rule}` · fase de {stage.lower()} · gravedad "
+                         f"{explain.SEVERITY_LABEL[info['severity']].lower()}", expanded=False):
+            st.markdown(f"**Qué detecta.** {info['what']}")
+            st.markdown("**Condiciones (todas deben cumplirse):**")
+            for cond in info["conditions"]:
+                st.markdown(f"- {cond}")
+            st.markdown(f"**Diseño.** {info['why']}")
+            st.markdown(f"**Limitación conocida.** {info['limits']}")
+    st.caption("Los umbrales son los valores por defecto del detector y se pueden cambiar con variables de entorno. "
+               "Cada detección guarda los umbrales con los que se evaluó, de modo que su justificación no depende "
+               "de la configuración actual.")
+
+    st.subheader("2 · Puntuación de una alerta")
+    show_table(pd.DataFrame([
+        {"Factor": "Gravedad de la regla: alta", "Puntos": explain.SEVERITY_BASE["high"]},
+        {"Factor": "Gravedad de la regla: media", "Puntos": explain.SEVERITY_BASE["medium"]},
+        {"Factor": "Gravedad de la regla: baja", "Puntos": explain.SEVERITY_BASE["low"]},
+        {"Factor": "Contraparte en tercer país de alto riesgo", "Puntos": explain.HIGH_RISK_COUNTRY_WEIGHT},
+    ]))
+    st.caption("Otros indicadores del enriquecimiento (puntuación de riesgo del cliente, operativa transfronteriza, "
+               "contraparte fuera de la UE) se descartaron porque en este dataset no separan el blanqueo de la "
+               "operativa normal. Se muestran como contexto, pero no puntúan.")
+
+    st.subheader("3 · Puntuación y estado de un caso")
+    show_table(pd.DataFrame([
+        {"Componente": "Alerta más grave del caso", "Puntos": "su puntuación"},
+        {"Componente": "Cada tipología adicional", "Puntos": f"+{explain.EXTRA_TYPOLOGY_WEIGHT}"},
+        {"Componente": "Cada alerta adicional", "Puntos": f"+{explain.EXTRA_ALERT_WEIGHT} (máximo +{explain.EXTRA_ALERT_CAP})"},
+        {"Componente": "Límite", "Puntos": "100"},
+    ]))
+    st.markdown("- **Prioridad:** " + ", ".join(f"{explain.PRIORITY_LABEL[n].lower()} ≥ {t}"
+                                                  for n, t in explain.PRIORITY_THRESHOLDS) + ", baja por debajo de 40. "
+                "Si las alertas cubren las tres fases del ciclo (colocación, estratificación e integración), la "
+                "prioridad es crítica con independencia de la puntuación.")
+    st.markdown("- **Estado:** el caso se **escala** cuando la cuenta activa más de una tipología o la prioridad es "
+                "crítica; si no, queda **abierto**.")
+    st.markdown("- **Por qué:** la correlación de tipologías distintas sobre una misma cuenta es la señal que mejor "
+                "separa el blanqueo de la operativa normal en este dataset.")
+
+
+def page_evaluacion(alerts, cases):
+    st.title("Evaluación frente a las etiquetas del dataset")
+    st.warning("Esta página usa las etiquetas del dataset sintético, que **no** intervienen en la detección: sirve "
+               "para validar el sistema, no para operar. En los modos de reproducción `rate` y `accelerated` las "
+               "ventanas temporales abarcan más tráfico del real y las cifras difieren de las de referencia, que se "
+               "calculan con las fechas originales.", icon="🧪")
+    labels = load_dataset_labels(str(settings.samples_dir))
+    if labels.empty or alerts.empty:
+        st.info("No hay etiquetas en samples/ o todavía no hay alertas.")
+        return
+    laundering = labels[labels["laundering"]]
+    ingested = get_source().ingested(laundering["transaction_id"].tolist())
+    present = laundering[laundering["transaction_id"].isin(ingested)]
+    bad_accounts = set(present["nameOrig"])
+    st.caption("Criterio (el mismo de la validación del alert-engine): una alerta o un caso es **acierto** si su "
+               "cuenta tiene alguna operación etiquetada como blanqueo entre las transacciones ingeridas.")
+
+    hits = alerts["account"].isin(bad_accounts)
+    case_hits = cases["account"].isin(bad_accounts) if not cases.empty else pd.Series(dtype=bool)
+    detected = bad_accounts & set(alerts["account"])
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Cuentas con blanqueo ingeridas", fmt.integer(len(bad_accounts)))
+    c2.metric("…detectadas (cobertura)", fmt.pct(len(detected) / len(bad_accounts)) if bad_accounts else "—")
+    c3.metric("Precisión de las alertas", fmt.pct(hits.mean()))
+    c4.metric("Precisión de los casos", fmt.pct(case_hits.mean()) if not cases.empty else "—")
+
+    def precision_by(frame, flags, column, label, mapper):
+        out = (frame.assign(acierto=flags.values).groupby(column)["acierto"].agg(["size", "sum", "mean"]).reset_index())
+        out[column] = out[column].map(mapper)
+        return out.rename(columns={column: label, "size": "Total", "sum": "Aciertos", "mean": "Precisión"})
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Casos por prioridad**")
+        if not cases.empty:
+            table = precision_by(cases, case_hits, "priority", "Prioridad", prio)
+            show_table(table, {"Precisión": fmt.pct})
+        st.markdown("**Casos por estado**")
+        if not cases.empty:
+            show_table(precision_by(cases, case_hits, "status", "Estado", status), {"Precisión": fmt.pct})
+    with right:
+        st.markdown("**Alertas por regla**")
+        show_table(precision_by(alerts, hits, "rule", "Regla", str), {"Precisión": fmt.pct})
+        st.markdown("**Cobertura por tipología etiquetada**")
+        cover = []
+        for label_typ, grp in present.groupby("typology"):
+            accounts = set(grp["nameOrig"])
+            same = accounts & set(alerts.loc[alerts["typology"] == label_typ, "account"])
+            cover.append({"Tipología etiquetada": typ(label_typ), "Cuentas": len(accounts),
+                          "Con alguna alerta": len(accounts & detected), "Con alerta de su tipología": len(same)})
+        show_table(pd.DataFrame(cover))
+    st.caption("La precisión por prioridad es la medida de si la priorización funciona: un analista que trabaje la "
+               "cola de arriba abajo debería encontrar antes los casos reales.")
+
+    with st.expander("Detalle por alerta"):
+        tx_labels = labels.set_index("transaction_id")["laundering"]
+        rows = []
+        for a in alerts.to_dict("records"):
+            ids = operation_ids(a)
+            marked = sum(bool(tx_labels.get(t, False)) for t in ids)
+            rows.append({"Alerta": a["alert_id"], "Tipología": typ(a["typology"]), "Prioridad": prio(a["priority"]),
+                         "Cuenta con blanqueo": fmt.yes_no(a["account"] in bad_accounts),
+                         "Operaciones etiquetadas": f"{marked} de {len(ids)}"})
+        show_table(pd.DataFrame(rows))
+
+
+def page_sistema(alerts, cases):
     st.title("Estado del sistema")
     src = get_source()
-    for key, value in src.status().items():
-        st.markdown(f"**{key}:** {value}")
-    st.markdown(f"**Detecciones leídas:** {len(det)}")
-    st.divider()
-    st.caption("La sección Casos muestra los tickets que publica el alert-engine (topic de casos); las secciones "
-               "Detecciones y Cuenta siguen mostrando las detecciones tal como las publica el detector.")
+    kv_table([(k, fmt.integer(v) if isinstance(v, (int, float)) else v) for k, v in src.status().items()])
+    st.caption(f"Alertas leídas: {fmt.integer(len(alerts))} · casos leídos: {fmt.integer(len(cases))}. "
+               "La interfaz lee el registro de MongoDB que escribe el persister y la red de transferencias de Neo4j.")
 
 
 # ------------------------------------------------------------------ navegación
-PAGES = {"Resumen": page_resumen, "Casos": page_casos, "Detecciones": page_detecciones, "Cuenta": page_cuenta, "Sistema": page_sistema}
+PAGES = {
+    "Resumen": lambda a, c: page_resumen(a, c),
+    "Casos": lambda a, c: page_casos(a, c),
+    "Alertas": lambda a, c: page_alertas(a),
+    "Cuenta": lambda a, c: page_cuenta(a, c),
+    "Reglas": lambda a, c: page_reglas(),
+    "Evaluación": lambda a, c: page_evaluacion(a, c),
+    "Sistema": lambda a, c: page_sistema(a, c),
+}
 st.session_state.setdefault("pagina", "Resumen")
 
 with st.sidebar:
@@ -328,13 +585,13 @@ with st.sidebar:
         st.rerun()
 
 if settings.demo:
-    st.warning("Modo demo: las detecciones y los casos se simulan a partir de las etiquetas del dataset. "
+    st.warning("Modo demo: las detecciones, alertas y casos se simulan a partir de las etiquetas del dataset. "
                "No son la salida del detector ni del alert-engine.", icon="⚠️")
 
 try:
-    detections = load_detections(get_source().name)
+    alerts_df = load_alerts(get_source().name)
+    cases_df = load_cases(get_source().name)
 except Exception as error:  # noqa: BLE001
-    st.error(f"No se pudo leer Kafka: {type(error).__name__}: {error}")
-    detections = pd.DataFrame(columns=["detection_id", "detected_at", "typology", "severity", "account",
-                                       "rule", "transaction_id", "amount", "tx_amount", "nameDest", "evidence"])
-PAGES[page](detections)
+    st.error(f"No se pudo leer MongoDB: {type(error).__name__}: {error}")
+    alerts_df, cases_df = alerts_frame([]), cases_frame([])
+PAGES[page](alerts_df, cases_df)

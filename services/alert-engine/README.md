@@ -36,6 +36,7 @@ La alerta es la detección valorada: se le asigna la fase del ciclo de blanqueo,
   "severity": "medium",
   "risk_score": 45,
   "priority": "medium",
+  "priority_reason": "45 puntos, igual o superior a 40: prioridad media.",
   "risk_factors": [{ "factor": "rule_severity", "weight": 45, "detail": "Regla structuring.v1 con gravedad medium" }],
   "amount": 16375.12,
   "transaction_id": "tx_0000002584",
@@ -51,6 +52,7 @@ La alerta es la detección valorada: se le asigna la fase del ciclo de blanqueo,
 - `aml_stage`: `structuring` → `placement` (colocación), `layering` → `layering` (estratificación), `integration` → `integration` (integración).
 - `amount` es el importe que la alerta pone en cuestión: el acumulado de la ventana en las reglas con estado, el de la operación en la integración.
 - `occurred_at` es el **tiempo del evento** (la transacción de disparo), no el reloj del servicio, por la misma razón que en el detector: la correlación debe dar el mismo resultado sea cual sea la velocidad de reproducción. Si la detección no trae contexto (detecciones anteriores a esta versión), se toma `evidence.ultima_operacion` y en último término `detected_at`.
+- `risk_factors` es el desglose de la puntuación: la suma de los pesos (con tope 100) es `risk_score`, y `priority_reason` explica en una frase qué umbral de prioridad alcanza.
 - Se publica con clave `account`.
 
 ### Puntuación y prioridad
@@ -106,8 +108,15 @@ El peso de la correlación responde a lo observado en la validación del detecto
   "version": 3,
   "account": "ES1652191319237535425394",
   "status": "escalated",
+  "status_reason": "Escalado: la cuenta activa 2 tipologías distintas (colocación, estratificación).",
   "priority": "high",
+  "priority_reason": "70 puntos, igual o superior a 60: prioridad alta.",
   "risk_score": 70,
+  "score_breakdown": [
+    { "component": "max_alert_score", "points": 45, "detail": "Puntuación de la alerta más grave (structuring, alt_…)" },
+    { "component": "extra_typologies", "points": 15, "detail": "1 tipología(s) adicional(es) × 15" },
+    { "component": "extra_alerts", "points": 10, "detail": "2 alerta(s) adicional(es) × 5, máximo 15" }
+  ],
   "typologies": ["layering", "structuring"],
   "aml_stages": ["placement", "layering"],
   "alert_count": 3,
@@ -132,6 +141,7 @@ El peso de la correlación responde a lo observado en la validación del detecto
 - `rationale` es el **fundamento** del caso, generado por plantillas a partir de la evidencia ([narrative.py](alert_engine/narrative.py)): cada frase es trazable a un dato de una alerta y no se afirma nada que la evidencia no contenga. Va de lo general (alcance, fases del ciclo) a lo particular (cronología) y termina con los factores agravantes.
 - `recommended_action`: con prioridad crítica, escalar a cumplimiento y valorar la comunicación a la UIF; escalado, revisión prioritaria; abierto, revisión ordinaria.
 - `alerts` es la cronología con una descripción por alerta.
+- `score_breakdown` desglosa la puntuación del caso: sus puntos suman `risk_score` (si la suma supera 100 se añade un componente `cap` negativo). `priority_reason` justifica la prioridad (umbral alcanzado o ciclo completo) y `status_reason` el estado (escalado por varias tipologías o prioridad crítica; abierto en otro caso). Con estos tres campos el caso explica por sí mismo por qué está donde está en la cola.
 - `amount_flagged` suma los importes de las alertas. Una misma transferencia puede participar en una alerta de fraccionamiento y en otra de estratificación, de modo que es una magnitud de alcance y no un saldo.
 - Cada cambio publica una **instantánea completa** con `version` creciente y clave `case_id`. Los consumidores se quedan con la versión más alta (MongoDB y Neo4j lo hacen así).
 

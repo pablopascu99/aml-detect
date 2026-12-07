@@ -119,6 +119,21 @@ ventana completa, que es la magnitud relevante para quien revise la alerta: en
 una detección de este tipo el campo `amount` recoge únicamente la operación que
 cerró el patrón y por sí solo no transmite el alcance de lo señalado.
 
+Para que cada detección se pueda justificar operación a operación, las reglas con
+estado guardan también:
+
+| Campo | Contenido |
+|---|---|
+| `operaciones` | Identificadores de las transacciones de la ventana que componen el patrón, en orden; la última es la de disparo |
+| `transferencias_minimas` | Número mínimo de transferencias que exige la regla |
+| `tipo_operacion` | Tipo de operación que evalúa la regla (`SEPA_CT`) |
+
+Junto con los umbrales que ya incluía la evidencia (`threshold`, `minimo_acumulado`,
+`suelo_importe`, `destinos_minimos`, `ventana_horas`), la detección contiene todos
+los parámetros con los que se evaluó, de modo que su justificación no depende de
+la configuración vigente cuando se consulta. La interfaz contrasta cada criterio
+con lo observado y muestra las operaciones a partir de estos campos.
+
 El campo `severity` tampoco es fijo: cada regla emite con la gravedad que
 corresponde a su fiabilidad, según se indica en su apartado.
 

@@ -22,7 +22,7 @@ flowchart LR
     T2 -->|persister| MR[(MongoDB<br/>aml.transactions · aml.detections<br/>aml.alerts · aml.cases)]
     DR -->|persister| MR
     A & CS -->|persister| MR
-    DR --> GUI[gui :8501]
+    MR --> GUI[gui :8501]
     G --> GUI
     UI[Kafbat UI :8080] --- K{{Kafka :9092}}
     MUI[Mongo Express :8081] --- M
@@ -41,7 +41,7 @@ services/enricher/        # consume transactions.raw, enriquece desde MongoDB y 
 services/detector/        # reglas AML sobre transactions.enriched; publica detections.raw (ver services/detector/README.md)
 services/alert-engine/    # alertas priorizadas por detección y casos (tickets) por correlación (ver services/alert-engine/README.md)
 services/persister/       # registro en MongoDB de transacciones, detecciones, alertas y casos (ver services/persister/README.md)
-services/gui/             # interfaz gráfica (Streamlit): detecciones, cuentas y red de transferencias
+services/gui/             # interfaz gráfica (Streamlit): casos, alertas explicadas, cuentas, reglas y evaluación
 services/graph/           # esquema Neo4j, graph-loader (streaming) y seed de referencia (ver services/graph/README.md)
 samples/                  # recortes ligeros del dataset (ver source/README.md §9)
 source/                   # preparación y europeización del dataset completo (no versionado salvo scripts y reference/)
@@ -59,7 +59,7 @@ docker compose --profile inject up injector   # lanza el inyector con la config 
 - Neo4j Browser: <http://localhost:7474> (`neo4j` / `aml-detect`).
 - Interfaz gráfica: <http://localhost:8501> (ver [services/gui/README.md](services/gui/README.md)).
 - Kafka desde el host: `localhost:9092`. Desde otros contenedores de la red `aml-net`: `kafka:29092`. MongoDB: `localhost:27017` / `mongo:27017`. Neo4j Bolt: `localhost:7687` / `neo4j:7687`.
-- Datos persistidos en los volúmenes `kafka-data`, `mongo-data` y `neo4j-data`; `docker compose down -v` los borra.
+- Datos persistidos en los volúmenes `kafka-data`, `mongo-data` y `neo4j-data`. Para borrarlos y repetir desde cero usa `docker compose --profile inject down -v`: sin `--profile inject`, `down` no elimina el contenedor del inyector, que queda apuntando a una red que ya no existe y el siguiente `up injector` falla con `network … not found`.
 
 ## Topics
 

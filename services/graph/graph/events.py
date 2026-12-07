@@ -82,6 +82,7 @@ def alert_to_row(alert):
         "severity": alert.get("severity"),
         "risk_score": alert.get("risk_score"),
         "priority": alert.get("priority"),
+        "priority_reason": alert.get("priority_reason"),
         "risk_factors": [f.get("factor") for f in alert.get("risk_factors") or []],
         "amount": alert.get("amount"),
         "case_id": alert.get("case_id"),
@@ -117,6 +118,8 @@ def case_to_row(case):
         "summary": case.get("summary"),
         "rationale": case.get("rationale"),
         "recommended_action": case.get("recommended_action"),
+        "priority_reason": case.get("priority_reason"),
+        "status_reason": case.get("status_reason"),
     }
     return {
         "case_id": case["case_id"],

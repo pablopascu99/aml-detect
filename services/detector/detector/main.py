@@ -194,6 +194,10 @@ class Detector:
         while not self.stopping:
             mensaje = self.consumer.poll(settings.poll_timeout)
             if mensaje is None:
+                # Sin trafico: se confirma el lote incompleto para que el lag
+                # del grupo llegue a cero en lugar de quedar pendiente hasta
+                # el siguiente mensaje o la parada.
+                self._confirmar(forzar=True)
                 continue
             if mensaje.error():
                 if mensaje.error().code() == KafkaError._PARTITION_EOF:
