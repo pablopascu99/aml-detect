@@ -1,6 +1,6 @@
 # aml-detect
 
-Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI, Neo4j), el inyector de transacciones en streaming, el motor de enriquecimiento, el grafo, el detector de tipologías, el motor de alertas y casos, el registro persistente en MongoDB, la interfaz gráfica y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8).
+Plataforma de detección AML basada en microservicios sobre Kafka, diseñada para el marco europeo (AMLR / AMLA). Este repositorio contiene la infraestructura (Kafka + UI, MongoDB + UI, Neo4j), el inyector de transacciones en streaming, el motor de enriquecimiento, el grafo, el detector de tipologías, el motor de alertas y casos, el registro persistente en MongoDB, la interfaz gráfica y los datos de muestra. El dataset es sintético y está europeizado: IBAN, raíles SEPA, importes en EUR y países UE / terceros países de alto riesgo (ver [source/README.md](source/README.md) §8). Deriva de AMLNet v2.0 (Huda et al., Zenodo, [10.5281/zenodo.21237971](https://doi.org/10.5281/zenodo.21237971)), licencia CC BY-NC 4.0: ver [Dataset](#dataset).
 
 ```mermaid
 flowchart LR
@@ -170,7 +170,11 @@ Realtime mapping: source +1 year(s) +0 day(s), timezone=Europe/Madrid, past even
 Skipped 23410 past events; first live event scheduled at 2026-10-16T13:05:02+02:00
 ```
 
-**Qué datos usar.** `samples/realtime_week` es una ventana rodante de 7 días que empieza en (hoy − 1 año). Quien tenga el dataset completo (`source/transactions/`, no versionado) la regenera y la sube con `python source/make_samples.py`; si la ventana ya no cubre la fecha actual el inyector saltará todos los eventos y terminará con `sent=0`. Cualquier otro recorte vale si contiene la fecha de hoy menos N años (por ejemplo `dev_week` servirá del 20 al 26 de octubre de 2026; `laundering_cases` cubre todo el rango pero con poca densidad). Para el dataset completo, `DATA_FILE=/ruta/transactions.csv`.
+**Qué datos usar.** `samples/realtime_week` es una ventana rodante de 7 días que empieza en (hoy − 1 año).
+
+> **Limitación: el recorte versionado caduca.** El `realtime_week` del repositorio se generó el 19 de octubre de 2026 y cubre del 2025-10-19 al 2025-10-25 del dataset, así que en modo `realtime` solo emite eventos entre el 19 y el 25 de octubre de 2026; fuera de esas fechas el inyector salta todos los eventos y termina con `sent=0`. No es un fallo: el recorte es una ventana fija sobre un dataset que en tiempo real avanza a 1x. Para usar el modo `realtime` otro día hay que regenerar el recorte desde el dataset original (ver [samples/LICENSE.md](samples/LICENSE.md#reproducir-los-datos-desde-la-fuente)) o apuntar `DATA_FILE` al dataset completo. Los modos `rate` y `accelerated` (el por defecto es `rate`) funcionan con cualquier recorte y no dependen de la fecha.
+
+Quien tenga el dataset completo (`source/transactions/`, no versionado) la regenera y la sube con `python source/make_samples.py`; si la ventana ya no cubre la fecha actual el inyector saltará todos los eventos y terminará con `sent=0`. Cualquier otro recorte vale si contiene la fecha de hoy menos N años (por ejemplo `dev_week` servirá del 20 al 26 de octubre de 2026; `laundering_cases` cubre todo el rango pero con poca densidad). Para el dataset completo, `DATA_FILE=/ruta/transactions.csv`.
 
 **Variables específicas.**
 
@@ -259,5 +263,11 @@ Se alimenta en **streaming**: `graph-loader` consume `transactions.enriched`, `a
 Modelo, decisiones, proceso de carga y consultas por tipología: [services/graph/README.md](services/graph/README.md).
 
 ## Dataset
+
+**Origen.** Los datos derivan de *AMLNet – Synthetic Anti-Money Laundering Benchmark Dataset, Version 2.0* (Huda, S. et al., Zenodo, 2026, DOI [10.5281/zenodo.21237971](https://doi.org/10.5281/zenodo.21237971)), un dataset bancario íntegramente sintético con transacciones de blanqueo etiquetadas por tipología.
+
+**Licencia.** AMLNet se publica bajo [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): permite redistribuir y adaptar los datos con atribución y sin fines comerciales. Los recortes de `samples/` y el directorio de `source/reference/` son obras derivadas (normalizadas y europeizadas) y se distribuyen bajo la misma licencia; el detalle de las modificaciones y la cita están en [samples/LICENSE.md](samples/LICENSE.md). El fichero original (~765 MB) y las capas completas no se suben al repositorio.
+
+**Qué incluye el repositorio.** Todo lo que el sistema necesita para ejecutarse: los cuatro recortes de `samples/` (~53 MB) y `source/reference/`. Tras clonar, `docker compose up -d` y `docker compose --profile inject up injector` funcionan sin descargar nada más. El dataset completo solo hace falta para regenerar los recortes (por ejemplo `realtime_week`, ver [Modo realtime](#modo-realtime-simulación-de-producción)) o para reproducir sobre todo el histórico.
 
 La preparación del dataset completo y la generación de los recortes están documentadas en [source/README.md](source/README.md).
