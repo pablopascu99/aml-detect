@@ -2,7 +2,7 @@
 
 Este directorio contiene la versión procesada del dataset bancario simulado para tareas de AML. La idea es separar claramente la fuente original, las transacciones normalizadas, el enriquecimiento derivado del metadata, las etiquetas y el informe de validación.
 
-El dataset original (AMLNet v2) está ambientado en Australia. Como el sistema se enmarca en el régimen europeo (AMLR/AMLD, supervisión de AMLA), se aplica una **etapa de europeización** que lo traslada a un contexto UE conservando ids, etiquetas e importes. Está descrita en la sección 8.
+El dataset original es *AMLNet – Synthetic Anti-Money Laundering Benchmark Dataset, Version 2.0* (Huda, S. et al., Zenodo, 2026, DOI [10.5281/zenodo.21237971](https://doi.org/10.5281/zenodo.21237971)), con licencia CC BY-NC 4.0; las obras derivadas de este repositorio se distribuyen bajo la misma licencia (ver [samples/LICENSE.md](../samples/LICENSE.md)). Está ambientado en Australia. Como el sistema se enmarca en el régimen europeo (AMLR/AMLD, supervisión de AMLA), se aplica una **etapa de europeización** que lo traslada a un contexto UE conservando ids, etiquetas e importes. Está descrita en la sección 8.
 
 ## Estructura del proyecto
 
@@ -43,9 +43,9 @@ source/
 
 La carpeta `original` conserva el CSV sin modificar:
 
-- `AMLNet_v2_transactions.csv`
+- `AMLNet_v2_transactions.csv` (764,6 MB, md5 `0d3702e54495385bb8f01a688466a4e3`)
 
-Es la referencia base para reconstruir el flujo de trabajo y para volver a generar cualquier dataset derivado si hace falta.
+No se versiona: se descarga de <https://zenodo.org/records/21237971> y se guarda en `source/original/`. Es la referencia base para reconstruir el flujo de trabajo y para volver a generar cualquier dataset derivado si hace falta.
 
 ## 2. Transacciones
 
@@ -269,7 +269,7 @@ Cada recorte vive en `samples/<nombre>/` y contiene los mismos cuatro ficheros (
 | `smoke_day` | Un día completo (2025-10-17) | ~10k | 30 | ~3 MB |
 | `dev_week` | Una semana completa (2025-10-20 → 2025-10-26) | ~42k | 82 (las 3 tipologías) | ~13 MB |
 | `laundering_cases` | Todos los casos de blanqueo + historial completo de sus cuentas origen + 150 cuentas normales aleatorias (semilla fija) | ~48k | 1.411 (todos) | ~15 MB |
-| `realtime_week` | Ventana rodante de 7 días desde (hoy − 1 año). Es el recorte que consume el inyector en `REPLAY_MODE=realtime`; **regenerar y subir cada semana** | ~42k | ~80 | ~13 MB |
+| `realtime_week` | Ventana rodante de 7 días desde (hoy − 1 año). Es el recorte que consume el inyector en `REPLAY_MODE=realtime`; **regenerar y subir cada semana**. La versión del repositorio cubre 2025-10-19 → 2025-10-25 (válida en `realtime` solo del 19 al 25 de octubre de 2026) | ~42k | 84 | ~13 MB |
 
 Uso recomendado:
 
