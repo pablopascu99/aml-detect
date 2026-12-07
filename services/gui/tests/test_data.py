@@ -81,7 +81,7 @@ def test_explain_structuring_checks_against_thresholds():
     ops = pd.DataFrame({"amount": [8200.75, 500.0, 1691.77]})
     sentence, rows = explain.explain_detection("structuring", evidence, ops)
     assert "10.392,52 €" in sentence and "48 h" in sentence
-    assert all(r["Cumple"] == "✅" for r in rows)
+    assert all(r["Cumple"] == "Sí" for r in rows)
     assert rows[1]["Observado"] == "máximo 8.200,75 €"
 
 
@@ -89,7 +89,7 @@ def test_explain_layering_flags_unmet_condition():
     evidence = {"transferencias": 3, "destinos_distintos": 2, "destinos_minimos": 3, "suelo_importe": 1000,
                 "ventana_horas": 72, "importe_acumulado": 8000}
     _, rows = explain.explain_detection("layering", evidence)
-    assert [r["Cumple"] for r in rows if r["Criterio"] == "Destinos distintos"] == ["❌"]
+    assert [r["Cumple"] for r in rows if r["Criterio"] == "Destinos distintos"] == ["No"]
 
 
 def test_case_breakdown_matches_alert_engine_rules():

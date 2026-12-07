@@ -88,7 +88,7 @@ def rule_info(rule):
 
 # -------------------------------------------------------- explicación de una detección
 def _check(criterion, observed, required, ok):
-    return {"Criterio": criterion, "Observado": observed, "Requisito": required, "Cumple": "✅" if ok else "❌"}
+    return {"Criterio": criterion, "Observado": observed, "Requisito": required, "Cumple": "Sí" if ok else "No"}
 
 
 def explain_detection(typology, evidence, operations=None):
@@ -169,7 +169,7 @@ def priority_reason(score):
 
 def alert_factors(severity, rule, context):
     factors = [{"factor": "rule_severity", "weight": SEVERITY_BASE.get(severity, 45),
-                "detail": f"Regla {rule} con gravedad {severity}"}]
+                "detail": f"Regla {rule} con gravedad {SEVERITY_LABEL.get(severity, severity).lower()}"}]
     if (context or {}).get("counterparty_is_high_risk"):
         factors.append({"factor": "high_risk_third_country", "weight": HIGH_RISK_COUNTRY_WEIGHT,
                         "detail": f"Contraparte en tercer país de alto riesgo ({context.get('counterparty_country')})"})

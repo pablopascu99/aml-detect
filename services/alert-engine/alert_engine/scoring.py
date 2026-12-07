@@ -23,6 +23,7 @@ STAGE_ORDER = ("placement", "layering", "integration")
 STAGE_LABELS = {"placement": "colocación", "layering": "estratificación", "integration": "integración"}
 
 SEVERITY_BASE = {"high": 60, "medium": 45, "low": 30}
+SEVERITY_LABELS = {"high": "alta", "medium": "media", "low": "baja"}
 HIGH_RISK_COUNTRY_WEIGHT = 20
 
 # Umbrales de prioridad, de mayor a menor
@@ -84,7 +85,7 @@ def risk_factors(detection):
     factors = [{
         "factor": "rule_severity",
         "weight": SEVERITY_BASE.get(severity, SEVERITY_BASE["medium"]),
-        "detail": f"Regla {detection.get('rule')} con gravedad {severity}",
+        "detail": f"Regla {detection.get('rule')} con gravedad {SEVERITY_LABELS.get(severity, severity)}",
     }]
     context = detection.get("context") or {}
     if context.get("counterparty_is_high_risk"):
